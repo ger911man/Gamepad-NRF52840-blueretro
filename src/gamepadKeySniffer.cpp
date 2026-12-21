@@ -1,11 +1,36 @@
 #include <Arduino.h>
 #include <Adafruit_TinyUSB.h>
 
-#define PIN_CSN   17  // ProMicro pin 017
-#define PIN_SCK   20  // ProMicro pin 020
-#define PIN_MOSI  22  // ProMicro pin 022
-#define PIN_MISO  24  // ProMicro pin 024 (via series resistor to MOSI)
+// ============================================================================
+// DEBUG CONFIGURATION
+// ============================================================================
+// Comment out "#define DEBUG" to completely strip all USB Serial code
+// (recommended when running on battery power inside the gamepad).
+#define DEBUG
 
+#ifdef DEBUG
+  #define DBG_BEGIN(baud)   Serial.begin(baud)
+  #define DBG_PRINT(x)      Serial.print(x)
+  #define DBG_PRINTLN(x)    Serial.println(x)
+  #define DBG_PRINTF(...)   do { char _b[96]; snprintf(_b, sizeof(_b), __VA_ARGS__); Serial.println(_b); } while (0)
+#else
+  #define DBG_BEGIN(baud)   ((void)0)
+  #define DBG_PRINT(x)      ((void)0)
+  #define DBG_PRINTLN(x)    ((void)0)
+  #define DBG_PRINTF(...)   ((void)0)
+#endif
+
+// ============================================================================
+// HARDWARE PIN DEFINITIONS (ProMicro nRF52840)
+// ============================================================================
+#define PIN_CSN   17  // ProMicro pin 017 -> Gamepad CS#
+#define PIN_SCK   20  // ProMicro pin 020 -> Gamepad CLK
+#define PIN_MOSI  22  // ProMicro pin 022 -> Gamepad MOSI (direct)
+#define PIN_MISO  24  // ProMicro pin 024 -> Gamepad MOSI (via series resistor)
+
+// ============================================================================
+// DMA BUFFERS & SHARED STATE
+// ============================================================================
 static uint8_t rx_buf[32];
 static uint8_t tx_buf[32];
 static uint8_t last_pkt[32];
@@ -15,6 +40,9 @@ volatile uint8_t last_rx_len  = 0;
 volatile uint8_t last_tx_type = 0x71;
 volatile bool    tx_done      = false;
 
+// ============================================================================
+// SPIS1 INTERRUPT HANDLER (Verified Instant-Sync Baseline)
+// ============================================================================
 extern "C" void SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQHandler(void) {
   if (NRF_SPIS1->EVENTS_END) {
     NRF_SPIS1->EVENTS_END = 0;
@@ -44,7 +72,7 @@ extern "C" void SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQHandler(void) {
       }
     }
 
-    // Re-arm EasyDMA immediately in 1 step (no EVENTS_ACQUIRED round-trip)
+    // Re-arm EasyDMA immediately in 1 step
     NRF_SPIS1->RXD.PTR    = (uint32_t)rx_buf;
     NRF_SPIS1->RXD.MAXCNT = sizeof(rx_buf);
     NRF_SPIS1->TXD.PTR    = (uint32_t)tx_buf;
@@ -66,9 +94,10 @@ void setup_spis() {
   tx_buf[6] = 0x12;
   tx_buf[7] = 0x12;
 
+  // NRF_P0->PIN_CNF[PIN_MISO] = (GPIO_PIN_CNF_DIR_Output  << GPIO_PIN_CNF_DIR_Pos) |
+  //                             (GPIO_PIN_CNF_DRIVE_H0H1 << GPIO_PIN_CNF_DRIVE_Pos);
   NRF_P0->PIN_CNF[PIN_MISO] = (GPIO_PIN_CNF_DIR_Output  << GPIO_PIN_CNF_DIR_Pos) |
-                              (GPIO_PIN_CNF_DRIVE_H0H1 << GPIO_PIN_CNF_DRIVE_Pos);
-
+                            (GPIO_PIN_CNF_DRIVE_S0S1 << GPIO_PIN_CNF_DRIVE_Pos);
   NRF_SPIS1->ENABLE    = 0;
   NRF_SPIS1->PSEL.CSN  = PIN_CSN;
   NRF_SPIS1->PSEL.SCK  = PIN_SCK;
@@ -82,7 +111,6 @@ void setup_spis() {
   NRF_SPIS1->DEF = 0x00;
   NRF_SPIS1->ORC = 0x00;
 
-  // Set initial EasyDMA buffer pointers before releasing semaphore
   NRF_SPIS1->RXD.PTR    = (uint32_t)rx_buf;
   NRF_SPIS1->RXD.MAXCNT = sizeof(rx_buf);
   NRF_SPIS1->TXD.PTR    = (uint32_t)tx_buf;
@@ -97,14 +125,19 @@ void setup_spis() {
 }
 
 void setup() {
-  Serial.begin(115200);
+  DBG_BEGIN(115200);
   setup_spis();
-  Serial.println("Phase-Locked Sync Test Ready!");
+  DBG_PRINTLN("PS2 Wireless Bridge Ready!");
 }
 
 void loop() {
-  static uint8_t prev_btn1 = 0xFF;
-  static uint8_t prev_btn2 = 0xFF;
+  static uint8_t  prev_btn1     = 0xFF;
+  static uint8_t  prev_btn2     = 0xFF;
+  static uint8_t  prev_rx       = 0x80;
+  static uint8_t  prev_ry       = 0x80;
+  static uint8_t  prev_lx       = 0x80;
+  static uint8_t  prev_ly       = 0x80;
+  static uint32_t last_print_ms = 0;
 
   if (packet_ready) {
     uint8_t len = last_rx_len;
@@ -114,18 +147,33 @@ void loop() {
 
     if (buf[0] == 0xA0 && len >= 2) {
       if (buf[1] == 0x71 || buf[1] == 0x81) {
-        Serial.print('.');
+        DBG_PRINT('.');
       } else if (buf[1] == 0x0F && len >= 8) {
-        if (buf[2] != prev_btn1 || buf[3] != prev_btn2) {
-          prev_btn1 = buf[2];
-          prev_btn2 = buf[3];
-          Serial.println();
-          for (uint8_t i = 0; i < 8; i++) {
-            if (buf[i] < 0x10) Serial.print('0');
-            Serial.print(buf[i], HEX);
-            Serial.print(' ');
-          }
-          Serial.println();
+        uint8_t btn1 = buf[2];
+        uint8_t btn2 = buf[3];
+        uint8_t rx   = buf[4];
+        uint8_t ry   = buf[5];
+        uint8_t lx   = buf[6];
+        uint8_t ly   = buf[7];
+
+        bool btn_changed = (btn1 != prev_btn1) || (btn2 != prev_btn2);
+        bool stick_moved = (abs((int)rx - (int)prev_rx) > 4) ||
+                           (abs((int)ry - (int)prev_ry) > 4) ||
+                           (abs((int)lx - (int)prev_lx) > 4) ||
+                           (abs((int)ly - (int)prev_ly) > 4);
+
+        if ((btn_changed || stick_moved) && (millis() - last_print_ms >= 20)) {
+          last_print_ms = millis();
+          prev_btn1     = btn1;
+          prev_btn2     = btn2;
+          prev_rx       = rx;
+          prev_ry       = ry;
+          prev_lx       = lx;
+          prev_ly       = ly;
+
+          DBG_PRINTF("RAW: %02X %02X %02X %02X %02X %02X %02X %02X | BTN: %02X %02X | RX:%3u RY:%3u LX:%3u LY:%3u",
+                     buf[0], buf[1], btn1, btn2, rx, ry, lx, ly,
+                     btn1, btn2, rx, ry, lx, ly);
         }
       }
     }
