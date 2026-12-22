@@ -61,7 +61,7 @@
 #define IDLE_SLEEP_TIMEOUT_MS    5000     // Enter SYSTEM OFF 5s after gamepad goes to sleep
 #define DIGITAL_STICK_THRESHOLD  60       // Left stick throw (0..127) to trigger D-Pad in Digital Mode
 #define TURBO_HALF_PERIOD_MS     33       // 33ms ON / 33ms OFF = ~15.1 Hz rapid-fire toggle rate
-#define TURBO_ELIGIBLE_MASK      0x00FFUL // Buttons 1..8 (Square, Cross, Circle, Triangle, L1, R1, L2, R2)
+#define TURBO_ELIGIBLE_MASK      0x03DBUL // Buttons 1..8 (Square, Cross, Circle, Triangle, L1, R1, L2, R2)
 
 // ============================================================================
 // 4. CUSTOM BLE HID REPORT DESCRIPTOR (GAMEPAD INPUT + PID RUMBLE OUTPUT)
@@ -483,20 +483,38 @@ int8_t map_axis(uint8_t raw) {
 uint16_t map_buttons(uint8_t btn1, uint8_t btn2) {
   uint16_t mask = 0;
 
-  if (!(btn2 & 0x01)) mask |= (1U << 0);  // Button 1:  Square
-  if (!(btn2 & 0x02)) mask |= (1U << 1);  // Button 2:  Cross (X)
-  if (!(btn2 & 0x04)) mask |= (1U << 2);  // Button 3:  Circle
-  if (!(btn2 & 0x08)) mask |= (1U << 3);  // Button 4:  Triangle
-  if (!(btn2 & 0x10)) mask |= (1U << 4);  // Button 5:  L1
-  if (!(btn2 & 0x20)) mask |= (1U << 5);  // Button 6:  R1
-  if (!(btn2 & 0x40)) mask |= (1U << 6);  // Button 7:  L2
-  if (!(btn2 & 0x80)) mask |= (1U << 7);  // Button 8:  R2
+  // BlueRetro Generic HID Button Table (Linux/Android BTN_GAMEPAD sequential order):
+  //   Bit 0  (Button 1)  = BTN_A (South)   -> Cross (X)
+  //   Bit 1  (Button 2)  = BTN_B (East)    -> Circle
+  //   Bit 2  (Button 3)  = BTN_C           -> (Unused on PS1/PS2)
+  //   Bit 3  (Button 4)  = BTN_X (North)   -> Square
+  //   Bit 4  (Button 5)  = BTN_Y (West)    -> Triangle
+  //   Bit 5  (Button 6)  = BTN_Z           -> (Unused on PS1/PS2)
+  //   Bit 6  (Button 7)  = BTN_TL          -> L1
+  //   Bit 7  (Button 8)  = BTN_TR          -> R1
+  //   Bit 8  (Button 9)  = BTN_TL2         -> L2
+  //   Bit 9  (Button 10) = BTN_TR2         -> R2
+  //   Bit 10 (Button 11) = BTN_SELECT      -> Select
+  //   Bit 11 (Button 12) = BTN_START       -> Start
+  //   Bit 12 (Button 13) = BTN_MODE        -> HOME (PS / BlueRetro Home)
+  //   Bit 13 (Button 14) = BTN_THUMBL      -> L3
+  //   Bit 14 (Button 15) = BTN_THUMBR      -> R3
 
-  if (!(btn1 & 0x01)) mask |= (1U << 8);  // Button 9:  Select
-  if (!(btn1 & 0x02)) mask |= (1U << 9);  // Button 10: Start
-  if (!(btn1 & 0x04)) mask |= (1U << 10); // Button 11: L3
-  if (!(btn1 & 0x08)) mask |= (1U << 11); // Button 12: R3
-  if (!(btn1 & 0x10)) mask |= (1U << 12); // Button 13: HOME (PS3 / BlueRetro Home)
+  if (!(btn2 & 0x02)) mask |= (1U << 0);   // Cross (X)
+  if (!(btn2 & 0x04)) mask |= (1U << 1);   // Circle
+  if (!(btn2 & 0x01)) mask |= (1U << 3);   // Square
+  if (!(btn2 & 0x08)) mask |= (1U << 4);   // Triangle
+
+  if (!(btn2 & 0x10)) mask |= (1U << 6);   // L1
+  if (!(btn2 & 0x20)) mask |= (1U << 7);   // R1
+  if (!(btn2 & 0x40)) mask |= (1U << 8);   // L2
+  if (!(btn2 & 0x80)) mask |= (1U << 9);   // R2
+
+  if (!(btn1 & 0x01)) mask |= (1U << 10);  // Select
+  if (!(btn1 & 0x02)) mask |= (1U << 11);  // Start
+  if (!(btn1 & 0x10)) mask |= (1U << 12);  // HOME (PS / BlueRetro Home)
+  if (!(btn1 & 0x04)) mask |= (1U << 13);  // L3
+  if (!(btn1 & 0x08)) mask |= (1U << 14);  // R3
 
   return mask;
 }
