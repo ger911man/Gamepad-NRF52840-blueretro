@@ -229,8 +229,8 @@ void loop() {
 #ifdef DEBUG
           char btn_str[80];
           format_buttons(hdr, btn1, btn2, btn_str, sizeof(btn_str));
-          DBG_PRINTF("PRESSED: %-24s | RX:%3u RY:%3u LX:%3u LY:%3u",
-                     btn_str, rx, ry, lx, ly);
+          DBG_PRINTF("[%02X %02X %02X] PRESSED: %-24s | RX:%3u RY:%3u LX:%3u LY:%3u",
+                     hdr, btn1, btn2, btn_str, rx, ry, lx, ly);
 #endif
         }
       }
