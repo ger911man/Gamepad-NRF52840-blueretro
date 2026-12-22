@@ -5,8 +5,9 @@
 // ============================================================================
 // DEBUG CONFIGURATION
 // ============================================================================
-// Keep "#define DEBUG" enabled while testing over USB (prevents SYSTEM OFF from
-// dropping the USB COM port). Comment it out for final battery operation!
+// Keep "#define DEBUG" enabled while testing over USB (enables Serial logs and
+// the [m] PWM motor speed test, and skips SYSTEM OFF so COM port stays open).
+// Comment out "#define DEBUG" before final untethered battery operation!
 #define DEBUG
 
 #ifdef DEBUG
@@ -24,7 +25,6 @@
 // ============================================================================
 // HARDWARE PIN DEFINITIONS (SuperMini / ProMicro nRF52840)
 // ============================================================================
-#define PIN_EXT_VCC  13  // P0.13: HIGH keeps external 3.3V VCC rail powered
 #define PIN_CSN      17  // ProMicro pin 017 -> Gamepad CS# (also SYSTEM OFF wake pin)
 #define PIN_SCK      20  // ProMicro pin 020 -> Gamepad CLK
 #define PIN_MOSI     22  // ProMicro pin 022 -> Gamepad MOSI (direct)
@@ -33,16 +33,102 @@
 // ============================================================================
 // POWER, MODE & TURBO CONFIGURATION
 // ============================================================================
-#define IDLE_SLEEP_TIMEOUT_MS    5000 // Enter SYSTEM OFF after 5s of no SPI traffic
-#define DIGITAL_STICK_THRESHOLD  60   // Left stick deflection (0..127) for D-Pad in Digital Mode
-#define TURBO_HALF_PERIOD_MS     33   // 33ms ON / 33ms OFF = ~15 Hz rapid-fire
+#define IDLE_SLEEP_TIMEOUT_MS    5000     // Enter SYSTEM OFF after 5s of no SPI traffic
+#define DIGITAL_STICK_THRESHOLD  60       // Left stick deflection (0..127) for D-Pad in Digital Mode
+#define TURBO_HALF_PERIOD_MS     33       // 33ms ON / 33ms OFF = ~15 Hz rapid-fire
 #define TURBO_ELIGIBLE_MASK      0x00FFUL // Buttons 1..8 (Square, Cross, Circle, Triangle, L1, R1, L2, R2)
 
 // ============================================================================
-// BLE HID GAMEPAD OBJECT
+// CUSTOM BLE HID REPORT DESCRIPTOR (Gamepad Input + PID Rumble Output)
 // ============================================================================
+// Report ID 1 (Input, 7 bytes):
+//   Byte 0..1 : 16 Buttons (LSB first)
+//   Byte 2    : D-Pad Hat Switch (0..7 = N..NW, 8 = Center)
+//   Byte 3..6 : X (LX), Y (LY), Z (RX), Rz (RY) [-127..+127]
+// Report ID 2 (Output, 4 bytes - Standard BLE HID Rumble / PID Magnitude):
+//   Byte 0    : Small / Weak Motor Magnitude (0..255)
+//   Byte 1    : Large / Strong Motor Magnitude (0..255)
+//   Byte 2    : Duration (0..255)
+//   Byte 3    : Loop Count (0..255)
+enum {
+  RID_GAMEPAD_IN  = 1,
+  RID_RUMBLE_OUT  = 2
+};
+
+const uint8_t desc_hid_gamepad_rumble[] = {
+  0x05, 0x01,        // Usage Page (Generic Desktop Ctrls)
+  0x09, 0x05,        // Usage (Game Pad)
+  0xA1, 0x01,        // Collection (Application)
+
+  // --- Input Report (Report ID 1) ---
+  0x85, RID_GAMEPAD_IN,
+
+  // 16 Buttons (2 bytes)
+  0x05, 0x09,        //   Usage Page (Button)
+  0x19, 0x01,        //   Usage Minimum (0x01)
+  0x29, 0x10,        //   Usage Maximum (0x10)
+  0x15, 0x00,        //   Logical Minimum (0)
+  0x25, 0x01,        //   Logical Maximum (1)
+  0x75, 0x01,        //   Report Size (1)
+  0x95, 0x10,        //   Report Count (16)
+  0x81, 0x02,        //   Input (Data,Var,Abs)
+
+  // 8-Way Hat Switch + 4-bit padding (1 byte)
+  0x05, 0x01,        //   Usage Page (Generic Desktop Ctrls)
+  0x09, 0x39,        //   Usage (Hat switch)
+  0x15, 0x00,        //   Logical Minimum (0)
+  0x25, 0x07,        //   Logical Maximum (7)
+  0x35, 0x00,        //   Physical Minimum (0)
+  0x46, 0x3B, 0x01,  //   Physical Maximum (315)
+  0x65, 0x14,        //   Unit (System: English Rotation, Length: Centimeter)
+  0x75, 0x04,        //   Report Size (4)
+  0x95, 0x01,        //   Report Count (1)
+  0x81, 0x42,        //   Input (Data,Var,Abs,Null)
+  0x75, 0x04,        //   Report Size (4) - Padding
+  0x95, 0x01,        //   Report Count (1)
+  0x81, 0x03,        //   Input (Const,Var,Abs)
+
+  // 4 Analog Axes: X (LX), Y (LY), Z (RX), Rz (RY) (4 bytes)
+  0x09, 0x30,        //   Usage (X)
+  0x09, 0x31,        //   Usage (Y)
+  0x09, 0x32,        //   Usage (Z)
+  0x09, 0x35,        //   Usage (Rz)
+  0x15, 0x81,        //   Logical Minimum (-127)
+  0x25, 0x7F,        //   Logical Maximum (127)
+  0x75, 0x08,        //   Report Size (8)
+  0x95, 0x04,        //   Report Count (4)
+  0x81, 0x02,        //   Input (Data,Var,Abs)
+
+  // --- Rumble Output Report (Report ID 2 - Physical Interface Device) ---
+  0x85, RID_RUMBLE_OUT,
+  0x05, 0x0F,        //   Usage Page (PID Page)
+  0x09, 0x97,        //   Usage (DC Enable Actuators)
+  0x15, 0x00,        //   Logical Minimum (0)
+  0x25, 0x01,        //   Logical Maximum (1)
+  0x75, 0x04,        //   Report Size (4)
+  0x95, 0x02,        //   Report Count (2)
+  0x91, 0x02,        //   Output (Data,Var,Abs)
+  0x09, 0x70,        //   Usage (Magnitude)
+  0x15, 0x00,        //   Logical Minimum (0)
+  0x26, 0xFF, 0x00,  //   Logical Maximum (255)
+  0x75, 0x08,        //   Report Size (8)
+  0x95, 0x03,        //   Report Count (3)
+  0x91, 0x02,        //   Output (Data,Var,Abs)
+
+  0xC0               // End Collection
+};
+
+typedef struct __attribute__((packed)) {
+  uint16_t buttons;
+  uint8_t  hat;
+  int8_t   x;
+  int8_t   y;
+  int8_t   z;
+  int8_t   rz;
+} custom_gamepad_report_t;
+
 BLEDis        bledis;
-BLEHidGamepad blehid;
+BLEHidGeneric blehid(1, 1, 0); // 1 Input Report, 1 Output Report, 0 Feature Reports
 
 // ============================================================================
 // DMA BUFFERS & SHARED STATE
@@ -51,14 +137,19 @@ static uint8_t rx_buf[32];
 static uint8_t tx_buf[32];
 static uint8_t last_pkt[32];
 
-volatile bool     packet_ready = false;
-volatile uint8_t  last_rx_len  = 0;
-volatile uint8_t  last_tx_type = 0x71;
-volatile bool     tx_done      = false;
-volatile bool spi_activity = false;
+volatile bool    packet_ready    = false;
+volatile uint8_t last_rx_len     = 0;
+volatile uint8_t last_tx_type    = 0x71;
+volatile bool    tx_done         = false;
+volatile bool    spi_activity    = false;
+
+// Rumble PWM state (0x00 = OFF, 0xC0..0xFF = PWM speed via 0x42 command)
+volatile uint8_t ble_rumble_pwm  = 0x00;
+volatile uint8_t dbg_rumble_pwm  = 0x00;
+volatile uint8_t motor_stop_reps = 0; // Sends 0x42 0x00 0x00 several times to ensure clean stop
 
 // ============================================================================
-// SPIS1 INTERRUPT HANDLER (Verified BLE + SPI Baseline)
+// SPIS1 INTERRUPT HANDLER (Verified BLE + SPI + PWM Motor Control)
 // ============================================================================
 extern "C" void SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQHandler(void) {
   if (NRF_SPIS1->EVENTS_END) {
@@ -84,9 +175,22 @@ extern "C" void SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQHandler(void) {
         }
       } else if (cmd == 0x07 && tx_done) {
         if (last_tx_type != 0x71 && last_tx_type != 0x81) {
-          tx_buf[1] = 0x0F;
-          tx_buf[2] = 0x00;
-          tx_buf[3] = 0x00;
+          uint8_t pwm = (dbg_rumble_pwm > 0) ? dbg_rumble_pwm : ble_rumble_pwm;
+          if (pwm > 0) {
+            tx_buf[1]       = 0x42; // PS2 Poll/Rumble command
+            tx_buf[2]       = pwm;
+            tx_buf[3]       = pwm;
+            motor_stop_reps = 4;    // Arm clean 0x42 0x00 0x00 stop sequence when pwm hits 0
+          } else if (motor_stop_reps > 0) {
+            tx_buf[1] = 0x42;
+            tx_buf[2] = 0x00;
+            tx_buf[3] = 0x00;
+            motor_stop_reps--;
+          } else {
+            tx_buf[1] = 0x0F;
+            tx_buf[2] = 0x00;
+            tx_buf[3] = 0x00;
+          }
           tx_buf[4] = 0x91;
           tx_buf[5] = 0x6D;
           tx_buf[6] = 0x12;
@@ -153,7 +257,30 @@ void setup_spis() {
 }
 
 // ============================================================================
-// DEEP SLEEP (SYSTEM OFF) WITH WAKE-ON-CSN LOW
+// BLE HID RUMBLE OUTPUT CALLBACK (Triggered by BlueRetro / Host Vibration)
+// ============================================================================
+void hid_rumble_output_cb(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, uint16_t len) {
+  (void)conn_hdl;
+  (void)chr;
+
+  if (len >= 2) {
+    uint8_t small_m = data[0];
+    uint8_t large_m = data[1];
+    uint8_t extra_m = (len >= 3) ? data[2] : 0;
+
+    uint8_t strong = (large_m > extra_m) ? large_m : extra_m;
+    uint8_t weak   = (small_m > 0) ? ((small_m < 0xD8) ? 0xD8 : small_m) : 0;
+    ble_rumble_pwm = (strong > weak) ? strong : weak;
+
+    DBG_PRINTF("[BLE RUMBLE] len=%u [%02X %02X] -> PWM=0x%02X",
+               len, data[0], data[1], ble_rumble_pwm);
+  } else if (len == 1) {
+    ble_rumble_pwm = (data[0] > 0) ? 0xFF : 0x00;
+  }
+}
+
+// ============================================================================
+// DEEP SLEEP (SYSTEM OFF) WITH WAKE-ON-CSN LOW (~98.5 uA)
 // ============================================================================
 void enter_deep_sleep() {
 #ifdef DEBUG
@@ -177,7 +304,6 @@ void enter_deep_sleep() {
   NRF_P0->PIN_CNF[PIN_MISO] = (GPIO_PIN_CNF_DIR_Input        << GPIO_PIN_CNF_DIR_Pos) |
                               (GPIO_PIN_CNF_INPUT_Disconnect << GPIO_PIN_CNF_INPUT_Pos);
 
-  // Arm PIN_CSN (P0.17) as SENSE_LOW wake trigger (pulled LOW when START wakes gamepad)
   NRF_P0->PIN_CNF[PIN_CSN] = (GPIO_PIN_CNF_DIR_Input      << GPIO_PIN_CNF_DIR_Pos) |
                              (GPIO_PIN_CNF_INPUT_Connect  << GPIO_PIN_CNF_INPUT_Pos) |
                              (GPIO_PIN_CNF_PULL_Pullup    << GPIO_PIN_CNF_PULL_Pos) |
@@ -201,6 +327,11 @@ void setup_ble() {
   bledis.setModel("DualShock 2 BLE");
   bledis.begin();
 
+  uint16_t input_len[]  = { sizeof(custom_gamepad_report_t) };
+  uint16_t output_len[] = { 4 };
+  blehid.setReportLen(input_len, output_len, nullptr);
+  blehid.setReportMap(desc_hid_gamepad_rumble, sizeof(desc_hid_gamepad_rumble));
+  blehid.setOutputReportCallback(RID_RUMBLE_OUT, hid_rumble_output_cb);
   blehid.begin();
 
   Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
@@ -218,19 +349,21 @@ void setup_ble() {
 // ============================================================================
 // INPUT MAPPING HELPERS
 // ============================================================================
+// Standard USB HID Hat Switch encoding: 0=Up, 1=UpRight, 2=Right, 3=DownRight,
+// 4=Down, 5=DownLeft, 6=Left, 7=UpLeft, 8=Centered (Null state)
 uint8_t build_hat_from_dirs(bool up, bool right, bool down, bool left) {
   if (up && down)     { up = false; down = false; }
   if (left && right)  { left = false; right = false; }
 
-  if (up && right)    return GAMEPAD_HAT_UP_RIGHT;
-  if (up && left)     return GAMEPAD_HAT_UP_LEFT;
-  if (down && right)  return GAMEPAD_HAT_DOWN_RIGHT;
-  if (down && left)   return GAMEPAD_HAT_DOWN_LEFT;
-  if (up)             return GAMEPAD_HAT_UP;
-  if (right)          return GAMEPAD_HAT_RIGHT;
-  if (down)           return GAMEPAD_HAT_DOWN;
-  if (left)           return GAMEPAD_HAT_LEFT;
-  return GAMEPAD_HAT_CENTERED;
+  if (up && right)    return 1;
+  if (up && left)     return 7;
+  if (down && right)  return 3;
+  if (down && left)   return 5;
+  if (up)             return 0;
+  if (right)          return 2;
+  if (down)           return 4;
+  if (left)           return 6;
+  return 8;
 }
 
 int8_t map_axis(uint8_t raw) {
@@ -241,40 +374,81 @@ int8_t map_axis(uint8_t raw) {
   return (int8_t)centered;
 }
 
-uint32_t map_buttons(uint8_t btn1, uint8_t btn2) {
-  uint32_t mask = 0;
+uint16_t map_buttons(uint8_t btn1, uint8_t btn2) {
+  uint16_t mask = 0;
 
-  if (!(btn2 & 0x01)) mask |= (1UL << 0);  // Button 1:  Square
-  if (!(btn2 & 0x02)) mask |= (1UL << 1);  // Button 2:  Cross (X)
-  if (!(btn2 & 0x04)) mask |= (1UL << 2);  // Button 3:  Circle
-  if (!(btn2 & 0x08)) mask |= (1UL << 3);  // Button 4:  Triangle
-  if (!(btn2 & 0x10)) mask |= (1UL << 4);  // Button 5:  L1
-  if (!(btn2 & 0x20)) mask |= (1UL << 5);  // Button 6:  R1
-  if (!(btn2 & 0x40)) mask |= (1UL << 6);  // Button 7:  L2
-  if (!(btn2 & 0x80)) mask |= (1UL << 7);  // Button 8:  R2
+  if (!(btn2 & 0x01)) mask |= (1U << 0);  // Button 1:  Square
+  if (!(btn2 & 0x02)) mask |= (1U << 1);  // Button 2:  Cross (X)
+  if (!(btn2 & 0x04)) mask |= (1U << 2);  // Button 3:  Circle
+  if (!(btn2 & 0x08)) mask |= (1U << 3);  // Button 4:  Triangle
+  if (!(btn2 & 0x10)) mask |= (1U << 4);  // Button 5:  L1
+  if (!(btn2 & 0x20)) mask |= (1U << 5);  // Button 6:  R1
+  if (!(btn2 & 0x40)) mask |= (1U << 6);  // Button 7:  L2
+  if (!(btn2 & 0x80)) mask |= (1U << 7);  // Button 8:  R2
 
-  if (!(btn1 & 0x01)) mask |= (1UL << 8);  // Button 9:  Select
-  if (!(btn1 & 0x02)) mask |= (1UL << 9);  // Button 10: Start
-  if (!(btn1 & 0x04)) mask |= (1UL << 10); // Button 11: L3
-  if (!(btn1 & 0x08)) mask |= (1UL << 11); // Button 12: R3
-  if (!(btn1 & 0x10)) mask |= (1UL << 12); // Button 13: HOME (PS / Guide)
+  if (!(btn1 & 0x01)) mask |= (1U << 8);  // Button 9:  Select
+  if (!(btn1 & 0x02)) mask |= (1U << 9);  // Button 10: Start
+  if (!(btn1 & 0x04)) mask |= (1U << 10); // Button 11: L3
+  if (!(btn1 & 0x08)) mask |= (1U << 11); // Button 12: R3
+  if (!(btn1 & 0x10)) mask |= (1U << 12); // Button 13: HOME (PS / Guide)
 
   return mask;
 }
+
+#ifdef DEBUG
+// Steps the rumble motor through Slow (0xC0), Medium (0xE0), Full (0xFF), and Stop (0x00)
+void handle_debug_motor_test() {
+  static bool     testing = false;
+  static uint8_t  step    = 0;
+  static uint32_t next_ms = 0;
+
+  if (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == 'm' || c == 'M') {
+      testing = true;
+      step    = 0;
+      next_ms = millis();
+      DBG_PRINTLN("[MOTOR TEST] Starting PWM speed ramp (0xC0 -> 0xE0 -> 0xFF -> OFF)...");
+    } else if (c == '0') {
+      testing        = false;
+      dbg_rumble_pwm = 0x00;
+      DBG_PRINTLN("[MOTOR TEST] Stopped");
+    }
+  }
+
+  if (testing && millis() >= next_ms) {
+    const uint8_t speeds[4] = { 0xC0, 0xE0, 0xFF, 0x00 };
+    if (step < 4) {
+      dbg_rumble_pwm = speeds[step];
+      DBG_PRINTF("  -> Motor PWM = 0x%02X (%s)",
+                 dbg_rumble_pwm,
+                 (dbg_rumble_pwm == 0x00) ? "STOP" :
+                 (dbg_rumble_pwm == 0xC0) ? "SLOW" :
+                 (dbg_rumble_pwm == 0xE0) ? "MEDIUM" : "FULL");
+      step++;
+      next_ms = millis() + 1200;
+    } else {
+      testing        = false;
+      dbg_rumble_pwm = 0x00;
+      DBG_PRINTLN("[MOTOR TEST] Complete.");
+    }
+  }
+}
+#endif
 
 // ============================================================================
 // MAIN SETUP & LOOP
 // ============================================================================
 void setup() {
   DBG_BEGIN(115200);
-  setup_ble();
+  setup_ble();  // Must initialize Bluefruit SoftDevice BEFORE configuring SPIS1 IRQ!
   setup_spis();
-  DBG_PRINTLN("PS2 BLE Gamepad Ready! [HOME short]=PS Home | [HOME hold]=Dig/Ana | [TURBO]=Rapid");
+  DBG_PRINTLN("PS2 BLE Gamepad Ready! [m]=Motor PWM Test | [HOME short]=PS Home | [HOME hold]=Dig/Ana");
 }
 
 void loop() {
   static uint8_t  raw_hdr       = 0x0F;
-  static uint32_t raw_buttons   = 0;
+  static uint16_t raw_buttons   = 0;
   static int8_t   raw_lx        = 0;
   static int8_t   raw_ly        = 0;
   static int8_t   raw_rx        = 0;
@@ -288,23 +462,29 @@ void loop() {
 
   static bool     prev_turbo_pressed = false;
   static bool     turbo_combo_used   = false;
-  static uint32_t prev_eligible_btns = 0;
-  static uint32_t turbo_armed_mask   = 0;
+  static uint16_t prev_eligible_btns = 0;
+  static uint16_t turbo_armed_mask   = 0;
   static bool     turbo_pulse_high   = true;
   static uint32_t last_turbo_ms      = 0;
 
-  static uint8_t  prev_hat      = GAMEPAD_HAT_CENTERED;
-  static uint32_t prev_buttons  = 0;
+  static uint8_t  prev_hat      = 8;
+  static uint16_t prev_buttons  = 0;
   static int8_t   prev_lx       = 0;
   static int8_t   prev_ly       = 0;
   static int8_t   prev_rx       = 0;
   static int8_t   prev_ry       = 0;
 
-  static uint32_t last_spi_ms = millis();
+  static uint32_t last_spi_ms   = millis();
+
+#ifdef DEBUG
+  handle_debug_motor_test();
+#endif
+
   if (spi_activity) {
     spi_activity = false;
     last_spi_ms  = millis();
   }
+
   if ((millis() - last_spi_ms) >= IDLE_SLEEP_TIMEOUT_MS) {
     enter_deep_sleep();
   }
@@ -343,8 +523,8 @@ void loop() {
 
       // 2. TURBO button:
       bool     turbo_pressed     = !(buf[2] & 0x20);
-      uint32_t cur_eligible_btns = raw_buttons & TURBO_ELIGIBLE_MASK;
-      uint32_t newly_pressed     = cur_eligible_btns & ~prev_eligible_btns;
+      uint16_t cur_eligible_btns = raw_buttons & TURBO_ELIGIBLE_MASK;
+      uint16_t newly_pressed     = cur_eligible_btns & ~prev_eligible_btns;
 
       if (turbo_pressed) {
         if (!prev_turbo_pressed) {
@@ -353,7 +533,7 @@ void loop() {
         if (newly_pressed != 0) {
           turbo_armed_mask ^= newly_pressed;
           turbo_combo_used  = true;
-          DBG_PRINTF("[TURBO] Armed mask: 0x%02lX", (unsigned long)turbo_armed_mask);
+          DBG_PRINTF("[TURBO] Armed mask: 0x%02X", turbo_armed_mask);
         }
       } else if (prev_turbo_pressed && !turbo_combo_used && turbo_armed_mask != 0) {
         turbo_armed_mask = 0;
@@ -366,9 +546,9 @@ void loop() {
 
   uint32_t now = millis();
 
-  uint32_t effective_buttons = raw_buttons & ~(1UL << 12);
+  uint16_t effective_buttons = raw_buttons & ~(1U << 12);
   if (now < home_pulse_until) {
-    effective_buttons |= (1UL << 12);
+    effective_buttons |= (1U << 12);
   }
 
   if ((effective_buttons & turbo_armed_mask) != 0) {
@@ -420,18 +600,18 @@ void loop() {
     prev_ry      = out_ry;
 
     if (Bluefruit.connected()) {
-      hid_gamepad_report_t report = {};
+      custom_gamepad_report_t report = {};
+      report.buttons = effective_buttons;
+      report.hat     = out_hat;
       report.x       = out_lx;
       report.y       = out_ly;
       report.z       = out_rx;
       report.rz      = out_ry;
-      report.hat     = out_hat;
-      report.buttons = effective_buttons;
-      blehid.report(&report);
+      blehid.inputReport(RID_GAMEPAD_IN, &report, sizeof(report));
     }
 
-    DBG_PRINTF("BLE [%s] -> HAT:%u | BTN:0x%04lX | LX:%4d LY:%4d RX:%4d RY:%4d",
+    DBG_PRINTF("BLE [%s] -> HAT:%u | BTN:0x%04X | LX:%4d LY:%4d RX:%4d RY:%4d",
                digital_mode ? "DIG" : "ANA",
-               out_hat, (unsigned long)effective_buttons, out_lx, out_ly, out_rx, out_ry);
+               out_hat, effective_buttons, out_lx, out_ly, out_rx, out_ry);
   }
 }
