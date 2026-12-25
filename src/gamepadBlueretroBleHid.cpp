@@ -5,7 +5,7 @@
  * Target Hardware:
  *   - MCU: SuperMini / ProMicro nRF52840 (Adafruit Feather nRF52840 Arduino Core)
  *   - Gamepad: Wireless PS2 Clone (COB Main MCU <-> 2.4 GHz Transceiver COB)
- *   - Host: BlueRetro (PS1/PS2/PS3/Retro Consoles), Windows, Android, Linux
+ *   - Host: BlueRetro (PS1/PS2/NES/Retro Consoles), Windows, Android, Linux
  *
  * Electrical Interface (3-Wire Half-Duplex SPI Emulation):
  *   The gamepad's main MCU talks to an onboard 2.4 GHz radio chip (nRF24L01-clone)
@@ -27,19 +27,18 @@
 // ============================================================================
 // 1. DEBUG & POWER CONFIGURATION
 // ============================================================================
-// Leave "#define DEBUG" commented out for normal battery operation:
-//   - Disables USB CDC Serial initialization (saves ~1.5-2.5 mA).
-//   - Enables nRF52840 SYSTEM OFF deep sleep (~98.5 uA total board + gamepad draw)
-//     after 5 seconds of gamepad inactivity.
-// Uncomment "#define DEBUG" during USB development to enable Serial logs and
-// the interactive [m] PWM motor speed test (SYSTEM OFF is skipped while DEBUG is on).
+// Safe to leave "#define DEBUG" enabled at all times:
+//   - Hardware VBUS detection (is_usb_connected()) only enables USB Serial when
+//     a USB cable is physically plugged in.
+//   - On LiPo battery (no USB cable), USB CDC never powers on and SYSTEM OFF
+//     (~98.5 uA total standby) engages automatically after 5 seconds of idle.
 // #define DEBUG
 
 #ifdef DEBUG
-  #define DBG_BEGIN(baud)   Serial.begin(baud)
-  #define DBG_PRINT(x)      Serial.print(x)
-  #define DBG_PRINTLN(x)    Serial.println(x)
-  #define DBG_PRINTF(...)   do { char _b[128]; snprintf(_b, sizeof(_b), __VA_ARGS__); Serial.println(_b); } while (0)
+  #define DBG_BEGIN(baud)   do { if (is_usb_connected()) Serial.begin(baud); } while (0)
+  #define DBG_PRINT(x)      do { if (is_usb_connected()) Serial.print(x); } while (0)
+  #define DBG_PRINTLN(x)    do { if (is_usb_connected()) Serial.println(x); } while (0)
+  #define DBG_PRINTF(...)   do { if (is_usb_connected()) { char _b[128]; snprintf(_b, sizeof(_b), __VA_ARGS__); Serial.println(_b); } } while (0)
 #else
   #define DBG_BEGIN(baud)   ((void)0)
   #define DBG_PRINT(x)      ((void)0)
@@ -56,18 +55,23 @@
 #define PIN_MISO     24  // P0.24 -> Gamepad Shared Data Line (through 1 kOhm resistor)
 
 // ============================================================================
-// 3. BEHAVIORAL CONSTANTS (SLEEP, ANALOG/DIGITAL MODE, TURBO)
+// 3. BEHAVIORAL CONSTANTS (SLEEP, RUMBLE WATCHDOG, MODE, TURBO)
 // ============================================================================
 #define IDLE_SLEEP_TIMEOUT_MS    5000     // Enter SYSTEM OFF 5s after gamepad goes to sleep
+#define RUMBLE_TIMEOUT_MS        2000     // Auto-stop motor if no BLE rumble refresh within 2s
 #define DIGITAL_STICK_THRESHOLD  60       // Left stick throw (0..127) to trigger D-Pad in Digital Mode
 #define TURBO_HALF_PERIOD_MS     33       // 33ms ON / 33ms OFF = ~15.1 Hz rapid-fire toggle rate
-#define TURBO_ELIGIBLE_MASK      0x03DBUL // Buttons 1..8 (Square, Cross, Circle, Triangle, L1, R1, L2, R2)
+
+// Eligible buttons for TURBO rapid-fire (mapped in BlueRetro / BTN_GAMEPAD bit positions):
+// Cross (bit 0), Circle (bit 1), Square (bit 3), Triangle (bit 4),
+// L1 (bit 6), R1 (bit 7), L2 (bit 8), R2 (bit 9)
+#define TURBO_ELIGIBLE_MASK      0x03DBUL
 
 // ============================================================================
 // 4. CUSTOM BLE HID REPORT DESCRIPTOR (GAMEPAD INPUT + PID RUMBLE OUTPUT)
 // ============================================================================
 // Report ID 1 (Input, Device -> Host, 7 bytes):
-//   Bytes 0..1 : 16-bit button bitmask (LSB first; bits 0..12 mapped, bits 13..15 unused)
+//   Bytes 0..1 : 16-bit button bitmask (LSB first; BTN_GAMEPAD sequential order)
 //   Byte  2    : Low nibble = 8-way D-Pad Hat Switch (0=N, 1=NE, ..., 7=NW, 8=Center/Null)
 //                High nibble = 4-bit constant padding
 //   Bytes 3..6 : Signed 8-bit analog axes (-127..+127, 0=Center):
@@ -167,33 +171,45 @@ static uint8_t rx_buf[32];   // EasyDMA receive buffer written by SPIS1 hardware
 static uint8_t tx_buf[32];   // EasyDMA transmit buffer clocked out on MISO (byte[0] is dummy during command byte)
 static uint8_t last_pkt[32]; // Snapshot of the latest 0xA0 payload packet for loop() processing
 
-volatile bool    packet_ready    = false; // True when last_pkt holds an unprocessed 0xA0 frame
-volatile uint8_t last_rx_len     = 0;     // Byte count of the snapshot in last_pkt
-volatile uint8_t last_tx_type    = 0x71;  // Header byte (rx_buf[1]) of the most recent 0xA0 packet
-volatile bool    tx_done         = false; // True after 0xA0 TX load; arms STATUS=0x60 for next 0x07 poll
-volatile bool    spi_activity    = false; // Set on every valid SPI transaction to reset sleep timer
+volatile bool     packet_ready    = false; // True when last_pkt holds an unprocessed 0xA0 frame
+volatile uint8_t  last_rx_len     = 0;     // Byte count of the snapshot in last_pkt
+volatile uint8_t  last_tx_type    = 0x71;  // Header byte (rx_buf[1]) of the most recent 0xA0 packet
+volatile bool     tx_done         = false; // True after 0xA0 TX load; arms STATUS=0x60 for next 0x07 poll
+volatile bool     spi_activity    = false; // Set on every valid SPI transaction to reset sleep timer
 
 // Rumble motor PWM state (0x00 = OFF, 0xC0..0xFF = variable motor speed)
-volatile uint8_t ble_rumble_pwm  = 0x00;  // Target PWM requested by BLE host (BlueRetro / PC)
-volatile uint8_t dbg_rumble_pwm  = 0x00;  // Target PWM override from Serial 'm' test command
-volatile uint8_t motor_stop_reps = 0;     // Counter to transmit "0x42 0x00 0x00" 4x on motor stop
+volatile uint8_t  ble_rumble_pwm  = 0x00;  // Target PWM requested by BLE host (BlueRetro / PC)
+volatile uint32_t last_rumble_ms  = 0;     // Timestamp of last non-zero BLE rumble report
+volatile uint8_t  dbg_rumble_pwm  = 0x00;  // Target PWM override from Serial 'm' test command
+volatile uint8_t  motor_stop_reps = 0;     // Counter to transmit "0x42 0x00 0x00" 4x on motor stop
 
 // ============================================================================
-// 6. SPIS1 HARDWARE INTERRUPT HANDLER (PROTOCOL EMULATION)
+// 6. HARDWARE USB VBUS HELPER
+// ============================================================================
+/**
+ * Returns true if 5V USB VBUS is physically present on the nRF52840.
+ * Allows #define DEBUG to stay enabled safely without wasting battery on LiPo.
+ */
+inline bool is_usb_connected() {
+  return (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) != 0;
+}
+
+// ============================================================================
+// 7. SPIS1 HARDWARE INTERRUPT HANDLER (PROTOCOL EMULATION)
 // ============================================================================
 /**
  * Emulates the nRF24L01-style SPI state machine expected by the gamepad's COB MCU:
  *   1. Boot check: Gamepad sends 0x00 (R_REGISTER CONFIG) -> expects 0x0E.
  *   2. TX load:    Gamepad sends 0xA0 [type] [payload...] -> we record [type] and stage
  *                  STATUS = 0x60 (RX_DR=1, TX_DS=1) for the upcoming 0x07 status poll.
- *   3. Status poll: Gamepad sends 0x07 -> reads 0x60; ISR immediately stages the 6-byte
- *                  ACK payload into tx_buf[1..6] for the 0x61 read 3.75 us later:
+ *   3. Status poll: Gamepad sends 0x07 -> reads 0x60; ISR immediately stages the 7-byte
+ *                  ACK payload into tx_buf[1..7] for the 0x61 read 3.75 us later:
  *                    - Pairing/Sync packets (type 0x71 or 0x81):
  *                        Reply: 0x72, 0x00, 0x00, 0x91, 0x6D, 0x12, 0x12 (paired ID)
  *                    - Active Gameplay packets (type 0x0F, 0x0E, 0x0D, 0x0B, 0x07):
  *                        Reply (Motor ON):  0x42, [pwm], [pwm], 0x91, 0x6D, 0x12, 0x12
  *                        Reply (Motor OFF): 0x0F, 0x00,  0x00,  0x91, 0x6D, 0x12, 0x12
- *   4. ACK read:   Gamepad sends 0x61 (R_RX_PAYLOAD) -> clocks out tx_buf[1..6], and ISR
+ *   4. ACK read:   Gamepad sends 0x61 (R_RX_PAYLOAD) -> clocks out tx_buf[1..7], and ISR
  *                  resets tx_buf[1] = 0x0E for the next cycle.
  */
 extern "C" void SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQHandler(void) {
@@ -317,12 +333,12 @@ void setup_spis() {
 }
 
 // ============================================================================
-// 7. BLE HID RUMBLE OUTPUT & CONNECTION CALLBACKS
+// 8. BLE HID RUMBLE OUTPUT & CONNECTION CALLBACKS
 // ============================================================================
 /**
  * Invoked by Bluefruit whenever the connected BLE host writes to Output Report ID 2.
  * Combines dual-motor (Weak/Small + Strong/Large) magnitudes into a single PWM byte
- * for the gamepad's single rumble motor.
+ * and updates last_rumble_ms for the 2-second safety watchdog.
  */
 void hid_rumble_output_cb(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* data, uint16_t len) {
   (void)conn_hdl;
@@ -338,11 +354,17 @@ void hid_rumble_output_cb(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* da
     uint8_t strong = (large_m > extra_m) ? large_m : extra_m;
     uint8_t weak   = (small_m > 0) ? ((small_m < 0xD8) ? 0xD8 : small_m) : 0;
     ble_rumble_pwm = (strong > weak) ? strong : weak;
+    if (ble_rumble_pwm > 0) {
+      last_rumble_ms = millis();
+    }
 
     DBG_PRINTF("[BLE RUMBLE] len=%u [%02X %02X] -> PWM=0x%02X",
                len, data[0], data[1], ble_rumble_pwm);
   } else if (len == 1) {
     ble_rumble_pwm = (data[0] > 0) ? 0xFF : 0x00;
+    if (ble_rumble_pwm > 0) {
+      last_rumble_ms = millis();
+    }
   }
 }
 
@@ -357,23 +379,26 @@ void ble_disconnect_cb(uint16_t conn_hdl, uint8_t reason) {
 }
 
 // ============================================================================
-// 8. ULTRA-LOW-POWER DEEP SLEEP (SYSTEM OFF, ~98.5 uA TOTAL STANDBY)
+// 9. ULTRA-LOW-POWER DEEP SLEEP (SYSTEM OFF, ~98.5 uA TOTAL STANDBY)
 // ============================================================================
 /**
  * Triggered automatically 5 seconds after the gamepad's COB MCU enters sleep.
- * Shuts down BLE, disables SPIS1 EasyDMA clocks, and puts the nRF52840 into
- * SYSTEM OFF with GPIO SENSE_Low armed on PIN_CSN (P0.17). Pressing START on the
- * gamepad wakes its COB MCU, pulling CSN low and waking the nRF52840 in < 2 ms.
+ * When tethered over USB with DEBUG enabled, keeps the COM port open for testing;
+ * when running on LiPo battery (no USB VBUS), shuts down BLE, SPIS1, and USBD
+ * and puts the nRF52840 into SYSTEM OFF with GPIO SENSE_Low armed on PIN_CSN.
  */
 void enter_deep_sleep() {
 #ifdef DEBUG
-  static bool logged = false;
-  if (!logged) {
-    logged = true;
-    DBG_PRINTLN("[SLEEP] Gamepad idle > 5s (SYSTEM OFF skipped while DEBUG is enabled)");
+  if (is_usb_connected()) {
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      DBG_PRINTLN("[SLEEP] Idle > 5s (SYSTEM OFF skipped while USB cable is connected)");
+    }
+    return;
   }
-  return;
-#else
+#endif
+
   // 1. Stop BLE advertising and cleanly terminate any active BLE connection
   Bluefruit.Advertising.stop();
   uint16_t conn_hdl = Bluefruit.connHandle();
@@ -382,9 +407,10 @@ void enter_deep_sleep() {
     delay(30);
   }
 
-  // 2. Disable SPIS1 peripheral to stop EasyDMA high-frequency clock draw (~500 uA)
+  // 2. Disable SPIS1 and USB peripherals to eliminate high-frequency clock draw
   NVIC_DisableIRQ(SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQn);
   NRF_SPIS1->ENABLE = 0;
+  NRF_USBD->ENABLE  = 0;
 
   // 3. Disconnect MISO input buffer to avoid floating-pin leakage
   NRF_P0->PIN_CNF[PIN_MISO] = (GPIO_PIN_CNF_DIR_Input        << GPIO_PIN_CNF_DIR_Pos) |
@@ -399,11 +425,10 @@ void enter_deep_sleep() {
   // 5. Enter SYSTEM OFF (waking via CSN triggers a clean hardware reset into setup())
   sd_power_system_off();
   while (1) { __WFE(); }
-#endif
 }
 
 // ============================================================================
-// 9. BLE HID STACK INITIALIZATION & ADVERTISING
+// 10. BLE HID STACK INITIALIZATION & ADVERTISING
 // ============================================================================
 void setup_ble() {
   Bluefruit.begin();
@@ -439,11 +464,11 @@ void setup_ble() {
 }
 
 // ============================================================================
-// 10. GAMEPAD PACKET DECODING & MAPPING HELPERS
+// 11. GAMEPAD PACKET DECODING & MAPPING HELPERS
 // ============================================================================
 /**
  * Converts 4 directional booleans into a standard 8-way USB HID Hat Switch value:
- *   0=Up, 1=Up-Right, 2=Right, 3=Down-Right, 4=Down, 5=Down-Left, 6=Left, 7=Up-Left, 8=Center
+ *   0=Up, 1=Up-Right, 2=Right, 3=Down-Right, 4=Down, 5=Down-Left, 6=Left, 7=Up-Left, 8=Centered
  */
 uint8_t build_hat_from_dirs(bool up, bool right, bool down, bool left) {
   if (up && down)     { up = false; down = false; }
@@ -473,32 +498,26 @@ int8_t map_axis(uint8_t raw) {
 }
 
 /**
- * Decodes the gamepad's two active-low button registers (buf[2], buf[3]) into a
- * 16-bit active-high BLE HID button mask:
- *   - buf[3] (btn2): Square(0x01), Cross(0x02), Circle(0x04), Triangle(0x08),
- *                    L1(0x10), R1(0x20), L2(0x40), R2(0x80)
- *   - buf[2] (btn1): Select(0x01), Start(0x02), L3(0x04), R3(0x08), HOME(0x10)
- *   (Note: D-Pad bits live in the lower nibble of buf[1], and TURBO is 0x20 in buf[2])
+ * Maps active-low gamepad buttons (btn1 = buf[2], btn2 = buf[3]) into the Linux/Android
+ * BTN_GAMEPAD sequential HID bitmask expected by BlueRetro and Android out of the box:
+ *   Bit 0  (Button 1)  = BTN_A (South)   -> Cross (X)
+ *   Bit 1  (Button 2)  = BTN_B (East)    -> Circle
+ *   Bit 2  (Button 3)  = BTN_C           -> (Unused on PS1/PS2)
+ *   Bit 3  (Button 4)  = BTN_X (North)   -> Square
+ *   Bit 4  (Button 5)  = BTN_Y (West)    -> Triangle
+ *   Bit 5  (Button 6)  = BTN_Z           -> (Unused on PS1/PS2)
+ *   Bit 6  (Button 7)  = BTN_TL          -> L1
+ *   Bit 7  (Button 8)  = BTN_TR          -> R1
+ *   Bit 8  (Button 9)  = BTN_TL2         -> L2
+ *   Bit 9  (Button 10) = BTN_TR2         -> R2
+ *   Bit 10 (Button 11) = BTN_SELECT      -> Select
+ *   Bit 11 (Button 12) = BTN_START       -> Start
+ *   Bit 12 (Button 13) = BTN_MODE        -> HOME (PS / BlueRetro Home)
+ *   Bit 13 (Button 14) = BTN_THUMBL      -> L3
+ *   Bit 14 (Button 15) = BTN_THUMBR      -> R3
  */
 uint16_t map_buttons(uint8_t btn1, uint8_t btn2) {
   uint16_t mask = 0;
-
-  // BlueRetro Generic HID Button Table (Linux/Android BTN_GAMEPAD sequential order):
-  //   Bit 0  (Button 1)  = BTN_A (South)   -> Cross (X)
-  //   Bit 1  (Button 2)  = BTN_B (East)    -> Circle
-  //   Bit 2  (Button 3)  = BTN_C           -> (Unused on PS1/PS2)
-  //   Bit 3  (Button 4)  = BTN_X (North)   -> Square
-  //   Bit 4  (Button 5)  = BTN_Y (West)    -> Triangle
-  //   Bit 5  (Button 6)  = BTN_Z           -> (Unused on PS1/PS2)
-  //   Bit 6  (Button 7)  = BTN_TL          -> L1
-  //   Bit 7  (Button 8)  = BTN_TR          -> R1
-  //   Bit 8  (Button 9)  = BTN_TL2         -> L2
-  //   Bit 9  (Button 10) = BTN_TR2         -> R2
-  //   Bit 10 (Button 11) = BTN_SELECT      -> Select
-  //   Bit 11 (Button 12) = BTN_START       -> Start
-  //   Bit 12 (Button 13) = BTN_MODE        -> HOME (PS / BlueRetro Home)
-  //   Bit 13 (Button 14) = BTN_THUMBL      -> L3
-  //   Bit 14 (Button 15) = BTN_THUMBR      -> R3
 
   if (!(btn2 & 0x02)) mask |= (1U << 0);   // Cross (X)
   if (!(btn2 & 0x04)) mask |= (1U << 1);   // Circle
@@ -521,11 +540,13 @@ uint16_t map_buttons(uint8_t btn1, uint8_t btn2) {
 
 #ifdef DEBUG
 /**
- * Serial console test helper (enabled only when #define DEBUG is active):
+ * Serial console test helper (active only when USB cable is connected):
  *   - Press 'm' to ramp the rumble motor through Slow (0xC0), Medium (0xE0), Full (0xFF), Stop (0x00).
  *   - Press '0' to stop the motor immediately.
  */
 void handle_debug_motor_test() {
+  if (!is_usb_connected()) return;
+
   static bool     testing = false;
   static uint8_t  step    = 0;
   static uint32_t next_ms = 0;
@@ -565,10 +586,15 @@ void handle_debug_motor_test() {
 #endif
 
 // ============================================================================
-// 11. ARDUINO SETUP & MAIN EVENT LOOP
+// 12. ARDUINO SETUP & MAIN EVENT LOOP
 // ============================================================================
 void setup() {
+  // Ensure USBD is powered down if running on LiPo without USB attached
+  if (!is_usb_connected()) {
+    NRF_USBD->ENABLE = 0;
+  }
   DBG_BEGIN(115200);
+
   setup_ble();  // Initialize SoftDevice + BLE HID stack first
   setup_spis(); // Arm SPIS1 hardware slave + Priority 1 IRQ handler
   DBG_PRINTLN("PS2 BLE Gamepad Ready! [m]=Motor PWM Test | [HOME short]=PS Home | [HOME hold]=Dig/Ana");
@@ -612,14 +638,22 @@ void loop() {
   handle_debug_motor_test();
 #endif
 
+  uint32_t now = millis();
+
+  // Safety watchdog: stop motor automatically if BLE rumble report isn't refreshed within 2s
+  if (ble_rumble_pwm > 0 && (now - last_rumble_ms >= RUMBLE_TIMEOUT_MS)) {
+    ble_rumble_pwm = 0x00;
+    DBG_PRINTLN("[BLE RUMBLE] Watchdog timeout -> Motor stopped");
+  }
+
   // Track SPI activity timestamp in main loop (avoids calling millis() inside ISR)
   if (spi_activity) {
     spi_activity = false;
-    last_spi_ms  = millis();
+    last_spi_ms  = now;
   }
 
   // Enter SYSTEM OFF deep sleep 5 seconds after gamepad stops polling SPI
-  if ((millis() - last_spi_ms) >= IDLE_SLEEP_TIMEOUT_MS) {
+  if ((now - last_spi_ms) >= IDLE_SLEEP_TIMEOUT_MS) {
     enter_deep_sleep();
   }
 
@@ -645,21 +679,21 @@ void loop() {
       bool home_pressed = !(buf[2] & 0x10);
       if (home_pressed) {
         if (!prev_home_pressed) {
-          home_down_ms    = millis();
+          home_down_ms    = now;
           home_long_fired = false;
-        } else if (!home_long_fired && (millis() - home_down_ms >= 600)) {
+        } else if (!home_long_fired && (now - home_down_ms >= 600)) {
           home_long_fired = true;
           digital_mode    = !digital_mode;
           DBG_PRINTF("[MODE] Switched to %s",
                      digital_mode ? "DIGITAL (Left Stick -> D-Pad)" : "ANALOG (DualShock)");
         }
       } else if (prev_home_pressed && !home_long_fired) {
-        home_pulse_until = millis() + 120;
+        home_pulse_until = now + 120;
       }
       prev_home_pressed = home_pressed;
 
       // --- 2. TURBO Button Logic ---
-      //   - Hold TURBO + press any eligible button (1..8) : Toggle 15 Hz rapid-fire on that button
+      //   - Hold TURBO + press any eligible button : Toggle 15 Hz rapid-fire on that button
       //   - Tap TURBO alone (no other button pressed) : Clear all armed turbo buttons
       bool     turbo_pressed     = !(buf[2] & 0x20);
       uint16_t cur_eligible_btns = raw_buttons & TURBO_ELIGIBLE_MASK;
@@ -672,7 +706,7 @@ void loop() {
         if (newly_pressed != 0) {
           turbo_armed_mask ^= newly_pressed;
           turbo_combo_used  = true;
-          DBG_PRINTF("[TURBO] Armed mask: 0x%02X", turbo_armed_mask);
+          DBG_PRINTF("[TURBO] Armed mask: 0x%04X", turbo_armed_mask);
         }
       } else if (prev_turbo_pressed && !turbo_combo_used && turbo_armed_mask != 0) {
         turbo_armed_mask = 0;
@@ -683,9 +717,7 @@ void loop() {
     }
   }
 
-  uint32_t now = millis();
-
-  // Apply short-press PS3/BlueRetro Home pulse on Button 13
+  // Apply short-press PS3/BlueRetro Home pulse on Button 13 (bit 12)
   uint16_t effective_buttons = raw_buttons & ~(1U << 12);
   if (now < home_pulse_until) {
     effective_buttons |= (1U << 12);
@@ -717,7 +749,7 @@ void loop() {
   int8_t out_rx = raw_rx;
   int8_t out_ry = raw_ry;
 
-  // In Digital Mode (for legacy non-DualShock PS1 games), route Left Stick deflection
+  // In Digital Mode (for legacy non-DualShock PS1/NES games), route Left Stick deflection
   // onto the D-Pad Hat Switch and zero out all 4 analog axes.
   if (digital_mode) {
     if (raw_ly < -DIGITAL_STICK_THRESHOLD) dpad_up    = true;
