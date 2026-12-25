@@ -33,3 +33,13 @@
     * *Expected:* `5 seconds` after SPI polling stops, nRF52840 disconnects BLE and enters `SYSTEM OFF` (`~98.5 µA` total standby draw).
 * **TC-12 (Instant Wake):** Press `START` from deep sleep.
     * *Expected:* `CS#` low wakes nRF52840 in `< 2 ms`, green LED locks solid, and BLE reconnects automatically.
+
+### 6. Fail-Safe & Edge-Case Guards
+* **TC-13 (Rumble Safety Watchdog):** Trigger a continuous BLE rumble report (`PWM > 0`) without sending a stop report.
+  * *Expected:* Motor automatically stops after `2000 ms` (`RUMBLE_TIMEOUT_MS`), or immediately if BLE disconnects.
+* **TC-14 (Stuck-Input Neutral Fail-Safe):** Hold a button or thumbstick deflection until the gamepad's COB MCU enters sleep (or temporarily interrupt SPI frames).
+  * *Expected:* Within `150 ms` (`INPUT_FAILSAFE_MS`) of active SPI frames stopping, BLE HID reports reset cleanly to neutral (`buttons = 0`, `hat = 8`, `axes = 0`).
+* **TC-15 (Sleep-While-Rumbling Flush):** Trigger active rumble and allow the gamepad to hit idle timeout.
+  * *Expected:* `enter_deep_sleep()` clears PWM and flushes stop packets for `20 ms` before disabling `SPIS1`, ensuring the motor never stays spinning in `SYSTEM OFF`.
+* **TC-16 (Dynamic USB VBUS Power Management):** Boot with `#define DEBUG` enabled and a USB cable connected, then unplug the USB cable mid-session.
+  * *Expected:* Serial and `NRF_USBD` shut down immediately upon `VBUS` loss, and `SYSTEM OFF` (`~

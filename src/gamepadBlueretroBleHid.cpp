@@ -29,7 +29,8 @@
 // ============================================================================
 // Safe to leave "#define DEBUG" enabled at all times:
 //   - Hardware VBUS detection (is_usb_connected()) only enables USB Serial when
-//     a USB cable is physically plugged in.
+//     a USB cable is physically plugged in, and shuts down NRF_USBD immediately
+//     if the USB cable is unplugged mid-session.
 //   - On LiPo battery (no USB cable), USB CDC never powers on and SYSTEM OFF
 //     (~98.5 uA total standby) engages automatically after 5 seconds of idle.
 // #define DEBUG
@@ -55,10 +56,13 @@
 #define PIN_MISO     24  // P0.24 -> Gamepad Shared Data Line (through 1 kOhm resistor)
 
 // ============================================================================
-// 3. BEHAVIORAL CONSTANTS (SLEEP, RUMBLE WATCHDOG, MODE, TURBO)
+// 3. BEHAVIORAL & FAIL-SAFE CONSTANTS
 // ============================================================================
 #define IDLE_SLEEP_TIMEOUT_MS    5000     // Enter SYSTEM OFF 5s after gamepad goes to sleep
+#define INPUT_FAILSAFE_MS        150      // Reset inputs to neutral if active SPI frames pause > 150ms
 #define RUMBLE_TIMEOUT_MS        2000     // Auto-stop motor if no BLE rumble refresh within 2s
+#define BLE_ANALOG_INTERVAL_MS   8        // Cap analog-only BLE updates at 125 Hz (buttons send immediately)
+#define HOME_RELEASE_DEBOUNCE_MS 30       // Ignore single-frame SPI glitches during HOME long-press
 #define DIGITAL_STICK_THRESHOLD  60       // Left stick throw (0..127) to trigger D-Pad in Digital Mode
 #define TURBO_HALF_PERIOD_MS     33       // 33ms ON / 33ms OFF = ~15.1 Hz rapid-fire toggle rate
 
@@ -168,8 +172,8 @@ BLEHidGeneric blehid(1, 1, 0); // 1 Input Report, 1 Output Report, 0 Feature Rep
 // 5. EASYDMA BUFFERS & INTERRUPT-SHARED STATE
 // ============================================================================
 static uint8_t rx_buf[32];   // EasyDMA receive buffer written by SPIS1 hardware
-static uint8_t tx_buf[32];   // EasyDMA transmit buffer clocked out on MISO (byte[0] is dummy during command byte)
-static uint8_t last_pkt[32]; // Snapshot of the latest 0xA0 payload packet for loop() processing
+static uint8_t tx_buf[32];   // EasyDMA transmit buffer clocked out on MISO
+static uint8_t last_pkt[32]; // Snapshot of the latest 0xA0 payload packet for loop()
 
 volatile bool     packet_ready    = false; // True when last_pkt holds an unprocessed 0xA0 frame
 volatile uint8_t  last_rx_len     = 0;     // Byte count of the snapshot in last_pkt
@@ -243,7 +247,7 @@ extern "C" void SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQHandler(void) {
           // Active gameplay state: send 0x42 PWM rumble command when active, else 0x0F keep-alive
           uint8_t pwm = (dbg_rumble_pwm > 0) ? dbg_rumble_pwm : ble_rumble_pwm;
           if (pwm > 0) {
-            tx_buf[1]       = 0x42; // Command byte (bit 6 set) updates motor PWM register
+            tx_buf[1]       = 0x42; // Motor PWM command byte (bit 6 set)
             tx_buf[2]       = pwm;  // Motor 1 speed (0x00..0xFF)
             tx_buf[3]       = pwm;  // Motor 2 speed (0x00..0xFF)
             motor_stop_reps = 4;    // Ensure 4 explicit stop packets when pwm drops to 0
@@ -295,11 +299,11 @@ extern "C" void SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQHandler(void) {
 void setup_spis() {
   memset(rx_buf, 0x00, sizeof(rx_buf));
   memset(tx_buf, 0x00, sizeof(tx_buf));
-  tx_buf[1] = 0x0E; // Default idle CONFIG/STATUS byte
-  tx_buf[4] = 0x91; // Receiver ID byte 0
-  tx_buf[5] = 0x6D; // Receiver ID byte 1
-  tx_buf[6] = 0x12; // Receiver ID byte 2
-  tx_buf[7] = 0x12; // Receiver ID byte 3
+  tx_buf[1] = 0x0E;
+  tx_buf[4] = 0x91;
+  tx_buf[5] = 0x6D;
+  tx_buf[6] = 0x12;
+  tx_buf[7] = 0x12;
 
   // Configure MISO with Standard Drive (S0S1) to prevent loading shared data rising edges
   NRF_P0->PIN_CNF[PIN_MISO] = (GPIO_PIN_CNF_DIR_Output  << GPIO_PIN_CNF_DIR_Pos) |
@@ -388,6 +392,13 @@ void ble_disconnect_cb(uint16_t conn_hdl, uint8_t reason) {
  * and puts the nRF52840 into SYSTEM OFF with GPIO SENSE_Low armed on PIN_CSN.
  */
 void enter_deep_sleep() {
+  // Edge-Case Guard #3: Force rumble off and give SPIS1 20 ms to clock out stop frames
+  if (ble_rumble_pwm > 0 || dbg_rumble_pwm > 0) {
+    ble_rumble_pwm = 0x00;
+    dbg_rumble_pwm = 0x00;
+    delay(20);
+  }
+
 #ifdef DEBUG
   if (is_usb_connected()) {
     static bool logged = false;
@@ -608,13 +619,15 @@ void loop() {
   static int8_t   raw_ly        = 0;
   static int8_t   raw_rx        = 0;
   static int8_t   raw_ry        = 0;
+  static bool     inputs_active = false;
 
-  // Analog/Digital mode & HOME short/long-press state
-  static bool     digital_mode       = false; // false = Analog (default), true = Digital PS1 mode
-  static bool     prev_home_pressed  = false;
-  static uint32_t home_down_ms       = 0;
-  static bool     home_long_fired    = false;
-  static uint32_t home_pulse_until   = 0;
+  // Analog/Digital mode & HOME debounced short/long-press state
+  static bool     digital_mode         = false;
+  static bool     home_debounced       = false;
+  static uint32_t home_release_edge_ms = 0;
+  static uint32_t home_down_ms         = 0;
+  static bool     home_long_fired      = false;
+  static uint32_t home_pulse_until     = 0;
 
   // TURBO rapid-fire state
   static bool     prev_turbo_pressed = false;
@@ -632,21 +645,34 @@ void loop() {
   static int8_t   prev_rx       = 0;
   static int8_t   prev_ry       = 0;
 
-  static uint32_t last_spi_ms   = millis();
+  static uint32_t last_spi_ms        = millis();
+  static uint32_t last_active_pkt_ms = millis();
+  static uint32_t last_analog_ble_ms = 0;
+  static bool     prev_usb_connected = is_usb_connected();
+
+  uint32_t now = millis();
+
+  // Edge-Case Guard #5: Dynamic USB VBUS disconnect power-down mid-session
+  bool cur_usb_connected = is_usb_connected();
+  if (prev_usb_connected && !cur_usb_connected) {
+#ifdef DEBUG
+    Serial.end();
+#endif
+    NRF_USBD->ENABLE = 0;
+  }
+  prev_usb_connected = cur_usb_connected;
 
 #ifdef DEBUG
   handle_debug_motor_test();
 #endif
 
-  uint32_t now = millis();
-
-  // Safety watchdog: stop motor automatically if BLE rumble report isn't refreshed within 2s
+  // Edge-Case Guard #1: 2-second BLE rumble safety watchdog
   if (ble_rumble_pwm > 0 && (now - last_rumble_ms >= RUMBLE_TIMEOUT_MS)) {
     ble_rumble_pwm = 0x00;
     DBG_PRINTLN("[BLE RUMBLE] Watchdog timeout -> Motor stopped");
   }
 
-  // Track SPI activity timestamp in main loop (avoids calling millis() inside ISR)
+  // Track SPI activity timestamp in main loop
   if (spi_activity) {
     spi_activity = false;
     last_spi_ms  = now;
@@ -666,6 +692,9 @@ void loop() {
 
     // Ignore pairing packets (0x71, 0x81); parse active state packets (0x0F, 0x0E, 0x0D, 0x0B, 0x07)
     if (buf[0] == 0xA0 && len >= 8 && buf[1] != 0x71 && buf[1] != 0x81) {
+      last_active_pkt_ms = now;
+      inputs_active      = true;
+
       raw_hdr     = buf[1];
       raw_buttons = map_buttons(buf[2], buf[3]);
       raw_rx      = map_axis(buf[4]);
@@ -673,12 +702,12 @@ void loop() {
       raw_lx      = map_axis(buf[6]);
       raw_ly      = map_axis(buf[7]);
 
-      // --- 1. HOME Button Logic ---
-      //   - Hold >= 600 ms : Toggle Analog <-> Digital PS1 mode (does not trigger PS3 Home)
-      //   - Short press (< 600 ms) : Emit a 120 ms pulse on BLE Button 13 (PS3 / BlueRetro Home)
-      bool home_pressed = !(buf[2] & 0x10);
-      if (home_pressed) {
-        if (!prev_home_pressed) {
+      // Edge-Case Guard #4: Debounced HOME button (30 ms release filter)
+      bool raw_home_pressed = !(buf[2] & 0x10);
+      if (raw_home_pressed) {
+        home_release_edge_ms = 0;
+        if (!home_debounced) {
+          home_debounced  = true;
           home_down_ms    = now;
           home_long_fired = false;
         } else if (!home_long_fired && (now - home_down_ms >= 600)) {
@@ -687,10 +716,16 @@ void loop() {
           DBG_PRINTF("[MODE] Switched to %s",
                      digital_mode ? "DIGITAL (Left Stick -> D-Pad)" : "ANALOG (DualShock)");
         }
-      } else if (prev_home_pressed && !home_long_fired) {
-        home_pulse_until = now + 120;
+      } else if (home_debounced) {
+        if (home_release_edge_ms == 0) {
+          home_release_edge_ms = now;
+        } else if (now - home_release_edge_ms >= HOME_RELEASE_DEBOUNCE_MS) {
+          home_debounced = false;
+          if (!home_long_fired) {
+            home_pulse_until = now + 120;
+          }
+        }
       }
-      prev_home_pressed = home_pressed;
 
       // --- 2. TURBO Button Logic ---
       //   - Hold TURBO + press any eligible button : Toggle 15 Hz rapid-fire on that button
@@ -715,6 +750,21 @@ void loop() {
       prev_turbo_pressed = turbo_pressed;
       prev_eligible_btns = cur_eligible_btns;
     }
+  }
+
+  // Edge-Case Guard #2: Reset inputs to neutral if active SPI frames stop > 150 ms
+  if (inputs_active && (now - last_active_pkt_ms >= INPUT_FAILSAFE_MS)) {
+    inputs_active      = false;
+    raw_hdr            = 0x0F;
+    raw_buttons        = 0;
+    raw_lx             = 0;
+    raw_ly             = 0;
+    raw_rx             = 0;
+    raw_ry             = 0;
+    home_debounced     = false;
+    prev_turbo_pressed = false;
+    prev_eligible_btns = 0;
+    DBG_PRINTLN("[FAILSAFE] Active SPI paused > 150ms -> Inputs zeroed to neutral");
   }
 
   // Apply short-press PS3/BlueRetro Home pulse on Button 13 (bit 12)
@@ -765,16 +815,19 @@ void loop() {
 
   uint8_t out_hat = build_hat_from_dirs(dpad_up, dpad_right, dpad_down, dpad_left);
 
-  // Send BLE HID Input Report only when at least one button, hat, or axis value changes
-  if (out_hat != prev_hat || effective_buttons != prev_buttons ||
-      out_lx != prev_lx || out_ly != prev_ly ||
-      out_rx != prev_rx || out_ry != prev_ry) {
-    prev_hat     = out_hat;
-    prev_buttons = effective_buttons;
-    prev_lx      = out_lx;
-    prev_ly      = out_ly;
-    prev_rx      = out_rx;
-    prev_ry      = out_ry;
+  // Edge-Case Guard #6: Immediate BLE send on button/hat change; 8 ms (125 Hz) cap on analog-only motion
+  bool digital_changed = (out_hat != prev_hat) || (effective_buttons != prev_buttons);
+  bool analog_changed  = (out_lx != prev_lx) || (out_ly != prev_ly) ||
+                         (out_rx != prev_rx) || (out_ry != prev_ry);
+
+  if (digital_changed || (analog_changed && (now - last_analog_ble_ms >= BLE_ANALOG_INTERVAL_MS))) {
+    prev_hat           = out_hat;
+    prev_buttons       = effective_buttons;
+    prev_lx            = out_lx;
+    prev_ly            = out_ly;
+    prev_rx            = out_rx;
+    prev_ry            = out_ry;
+    last_analog_ble_ms = now;
 
     if (Bluefruit.connected()) {
       custom_gamepad_report_t report = {};
