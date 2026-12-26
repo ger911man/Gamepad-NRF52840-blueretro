@@ -187,9 +187,8 @@ volatile uint32_t last_rumble_ms  = 0;     // Timestamp of last non-zero BLE rum
 volatile uint8_t  dbg_rumble_pwm  = 0x00;  // Target PWM override from Serial 'm' test command
 volatile uint8_t  motor_stop_reps = 0;     // Counter to transmit "0x42 0x00 0x00" 4x on motor stop
 
-// True only when a BLE host (BlueRetro/PC) is connected
-volatile bool ble_is_connected = false;
-
+volatile bool ble_is_connected = false;    // True only when a BLE host (BlueRetro/PC) is connected
+volatile uint8_t sync_reply_reps  = 0;     // Sends 0x72 + Receiver ID 4x upon BLE connect to lock green LED
 
 // ============================================================================
 // 6. HARDWARE USB VBUS HELPER
@@ -246,19 +245,34 @@ extern "C" void SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQHandler(void) {
           packet_ready = true;
         }
       } else if (cmd == 0x07 && tx_done) {
-        // Gamepad just read STATUS = 0x60; stage ACK payload for immediate 0x61 read
         if (!ble_is_connected) {
-          // Hold off 0x72 sync & 0x0F keep-alive so gamepad LEDs blink until BLE connects
-          tx_done   = false;
-          tx_buf[1] = 0x0E;
-        } else if (last_tx_type != 0x71 && last_tx_type != 0x81) {
-          // Active gameplay state: send 0x42 PWM rumble command when active, else 0x0F keep-alive
+          // BLE not connected: keep COB alive with 0x0F + zeroed ID (no 0x72 / no Receiver ID)
+          // so onboard LEDs blink naturally until BLE connects
+          tx_buf[1] = 0x0F;
+          tx_buf[2] = 0x00;
+          tx_buf[3] = 0x00;
+          tx_buf[4] = 0x00;
+          tx_buf[5] = 0x00;
+          tx_buf[6] = 0x00;
+          tx_buf[7] = 0x00;
+        } else if (sync_reply_reps > 0 || last_tx_type == 0x71 || last_tx_type == 0x81) {
+          // BLE is connected and COB needs 0x72 sync lock -> turn green LED solid!
+          if (sync_reply_reps > 0) sync_reply_reps--;
+          tx_buf[1] = 0x72;
+          tx_buf[2] = 0x00;
+          tx_buf[3] = 0x00;
+          tx_buf[4] = 0x91;
+          tx_buf[5] = 0x6D;
+          tx_buf[6] = 0x12;
+          tx_buf[7] = 0x12;
+        } else {
+          // Active gameplay state (BLE connected & synced): 0x42 PWM rumble or 0x0F keep-alive
           uint8_t pwm = (dbg_rumble_pwm > 0) ? dbg_rumble_pwm : ble_rumble_pwm;
           if (pwm > 0) {
-            tx_buf[1]       = 0x42; // Motor PWM command byte (bit 6 set)
-            tx_buf[2]       = pwm;  // Motor 1 speed (0x00..0xFF)
-            tx_buf[3]       = pwm;  // Motor 2 speed (0x00..0xFF)
-            motor_stop_reps = 4;    // Ensure 4 explicit stop packets when pwm drops to 0
+            tx_buf[1]       = 0x42;
+            tx_buf[2]       = pwm;
+            tx_buf[3]       = pwm;
+            motor_stop_reps = 4;
           } else if (motor_stop_reps > 0) {
             tx_buf[1] = 0x42;
             tx_buf[2] = 0x00;
@@ -269,16 +283,6 @@ extern "C" void SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQHandler(void) {
             tx_buf[2] = 0x00;
             tx_buf[3] = 0x00;
           }
-          // Paired receiver ID bytes (must remain constant to keep solid green LED)
-          tx_buf[4] = 0x91;
-          tx_buf[5] = 0x6D;
-          tx_buf[6] = 0x12;
-          tx_buf[7] = 0x12;
-        } else {
-          // Pairing / Wake sync request (0x71 or 0x81) -> reply with 0x72 + receiver ID
-          tx_buf[1] = 0x72;
-          tx_buf[2] = 0x00;
-          tx_buf[3] = 0x00;
           tx_buf[4] = 0x91;
           tx_buf[5] = 0x6D;
           tx_buf[6] = 0x12;
@@ -386,13 +390,15 @@ void hid_rumble_output_cb(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* da
 void ble_connect_cb(uint16_t conn_hdl) {
   (void)conn_hdl;
   ble_is_connected = true;
-  DBG_PRINTLN("[BLE] Connected -> Allowing gamepad 0x72 sync lock");
+  sync_reply_reps  = 4; // Force 0x72 sync lock on next 4 SPI polls even if COB already moved to 0x0F
+  DBG_PRINTLN("[BLE] Connected -> Triggering gamepad 0x72 sync lock");
 }
 
 void ble_disconnect_cb(uint16_t conn_hdl, uint8_t reason) {
   (void)conn_hdl;
   (void)reason;
   ble_is_connected = false;
+  sync_reply_reps  = 0;
   ble_rumble_pwm   = 0x00;
   DBG_PRINTLN("[BLE] Disconnected -> Rumble cleared & gamepad sync paused");
 }
