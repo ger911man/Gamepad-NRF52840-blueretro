@@ -187,6 +187,10 @@ volatile uint32_t last_rumble_ms  = 0;     // Timestamp of last non-zero BLE rum
 volatile uint8_t  dbg_rumble_pwm  = 0x00;  // Target PWM override from Serial 'm' test command
 volatile uint8_t  motor_stop_reps = 0;     // Counter to transmit "0x42 0x00 0x00" 4x on motor stop
 
+// True only when a BLE host (BlueRetro/PC) is connected
+volatile bool ble_is_connected = false;
+
+
 // ============================================================================
 // 6. HARDWARE USB VBUS HELPER
 // ============================================================================
@@ -243,7 +247,11 @@ extern "C" void SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQHandler(void) {
         }
       } else if (cmd == 0x07 && tx_done) {
         // Gamepad just read STATUS = 0x60; stage ACK payload for immediate 0x61 read
-        if (last_tx_type != 0x71 && last_tx_type != 0x81) {
+        if (!ble_is_connected) {
+          // Hold off 0x72 sync & 0x0F keep-alive so gamepad LEDs blink until BLE connects
+          tx_done   = false;
+          tx_buf[1] = 0x0E;
+        } else if (last_tx_type != 0x71 && last_tx_type != 0x81) {
           // Active gameplay state: send 0x42 PWM rumble command when active, else 0x0F keep-alive
           uint8_t pwm = (dbg_rumble_pwm > 0) ? dbg_rumble_pwm : ble_rumble_pwm;
           if (pwm > 0) {
@@ -375,11 +383,18 @@ void hid_rumble_output_cb(uint16_t conn_hdl, BLECharacteristic* chr, uint8_t* da
 /**
  * Ensures the rumble motor stops immediately if Bluetooth disconnects mid-vibration.
  */
+void ble_connect_cb(uint16_t conn_hdl) {
+  (void)conn_hdl;
+  ble_is_connected = true;
+  DBG_PRINTLN("[BLE] Connected -> Allowing gamepad 0x72 sync lock");
+}
+
 void ble_disconnect_cb(uint16_t conn_hdl, uint8_t reason) {
   (void)conn_hdl;
   (void)reason;
-  ble_rumble_pwm = 0x00;
-  DBG_PRINTLN("[BLE] Disconnected -> Rumble motor cleared");
+  ble_is_connected = false;
+  ble_rumble_pwm   = 0x00;
+  DBG_PRINTLN("[BLE] Disconnected -> Rumble cleared & gamepad sync paused");
 }
 
 // ============================================================================
@@ -446,6 +461,8 @@ void setup_ble() {
   Bluefruit.setTxPower(0); // 0 dBm gives strong indoor range with minimal RF noise
   Bluefruit.setName("PS2 Wireless Gamepad");
   Bluefruit.autoConnLed(false); // Disable onboard LED blinking to save battery
+  Bluefruit.Periph.setDisconnectCallback(ble_disconnect_cb);
+  Bluefruit.Periph.setConnectCallback(ble_connect_cb);
   Bluefruit.Periph.setDisconnectCallback(ble_disconnect_cb);
 
   // Device Information Service (helps BlueRetro and OSes identify the controller)
