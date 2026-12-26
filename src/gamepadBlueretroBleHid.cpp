@@ -235,8 +235,14 @@ extern "C" void SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQHandler(void) {
       } else if (cmd == 0xA0 && len >= 2) {
         // Gamepad loaded a TX packet (W_TX_PAYLOAD): arm STATUS = 0x60 for 0x07 poll
         last_tx_type = rx_buf[1];
-        tx_done      = true;
-        tx_buf[1]    = 0x60;
+        if (ble_is_connected) {
+          tx_done   = true;
+          tx_buf[1] = 0x60; // RX_DR | TX_DS (ACK payload available)
+        } else {
+          // BLE disconnected: simulate lost RF ACK so COB immediately reverts to blinking LEDs!
+          tx_done   = false;
+          tx_buf[1] = 0x20; // TX_DS only (packet sent, no receiver ACK -> COB starts blinking!)
+        }
 
         // Copy packet to main loop buffer if previous packet has been consumed
         if (!packet_ready && len <= sizeof(last_pkt)) {
@@ -469,7 +475,8 @@ void setup_ble() {
   Bluefruit.autoConnLed(false); // Disable onboard LED blinking to save battery
   Bluefruit.Periph.setDisconnectCallback(ble_disconnect_cb);
   Bluefruit.Periph.setConnectCallback(ble_connect_cb);
-  Bluefruit.Periph.setDisconnectCallback(ble_disconnect_cb);
+  Bluefruit.Periph.setConnInterval(6, 12);         // 7.5 ms - 15 ms low-latency gamepad interval
+  Bluefruit.Periph.setConnSupervisionTimeout(100); // 100 * 10 ms = 1.0 s disconnect detection
 
   // Device Information Service (helps BlueRetro and OSes identify the controller)
   bledis.setManufacturer("Sony / PS2 BLE Bridge");
