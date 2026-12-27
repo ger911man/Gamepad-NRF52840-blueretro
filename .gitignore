@@ -1,7 +1,5 @@
-@"
 .pio/
 .idea/
 /tmp/
 /include/
 /lib/
-"@ | Out-File -FilePath .gitignore -Encoding utf8
