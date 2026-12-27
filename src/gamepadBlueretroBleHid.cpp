@@ -102,6 +102,15 @@
 // L1 (bit 6), R1 (bit 7), L2 (bit 8), R2 (bit 9)
 #define TURBO_ELIGIBLE_MASK 0x03DBUL
 
+// SPI Protocol Status & Transceiver ID Constants
+static constexpr uint8_t SPI_STAT_IDLE     = 0x0E; // No TX ACK payload pending
+static constexpr uint8_t SPI_STAT_TX_READY = 0x60; // 0x72 ACK payload ready for 0x07 poll
+static constexpr uint8_t PROTO_ID_0        = 0x91;
+static constexpr uint8_t PROTO_ID_1        = 0x6D;
+static constexpr uint8_t PROTO_ID_2        = 0x12;
+static constexpr uint8_t PROTO_ID_3        = 0x12;
+
+
 // ============================================================================
 // 4. CUSTOM BLE HID REPORT DESCRIPTOR (GAMEPAD INPUT + PID RUMBLE OUTPUT)
 // ============================================================================
@@ -206,12 +215,16 @@ static uint8_t tx_buf[32]; // EasyDMA transmit buffer clocked out on MISO
 static uint8_t
     last_pkt[32]; // Snapshot of the latest 0xA0 payload packet for loop()
 
-volatile bool     packet_ready    = false; // True when last_pkt holds an unprocessed 0xA0 frame
-volatile uint8_t  last_rx_len     = 0;     // Byte count of the snapshot in last_pkt
-volatile uint8_t  last_tx_type    = 0x71;  // Header byte (rx_buf[1]) of the most recent 0xA0 packet
-volatile bool     tx_done         = false; // True after 0xA0 TX load; arms STATUS=0x60 for next 0x07 poll
-volatile bool     spi_activity    = false; // Set on every valid SPI transaction to reset sleep timer
-volatile bool     spis_bridge_enabled = false;
+volatile bool packet_ready =
+    false; // True when last_pkt holds an unprocessed 0xA0 frame
+volatile uint8_t last_rx_len = 0; // Byte count of the snapshot in last_pkt
+volatile uint8_t last_tx_type =
+    0x71; // Header byte (rx_buf[1]) of the most recent 0xA0 packet
+volatile bool tx_done =
+    false; // True after 0xA0 TX load; arms STATUS=0x60 for next 0x07 poll
+volatile bool spi_activity =
+    false; // Set on every valid SPI transaction to reset sleep timer
+volatile bool spis_bridge_enabled = false;
 
 // Rumble motor PWM state (0x00 = OFF, 0xC0..0xFF = variable motor speed)
 volatile uint8_t ble_rumble_pwm =
@@ -252,7 +265,7 @@ inline bool is_usb_connected() {
  * 0x07): Reply (Motor ON):  0x42, [pwm], [pwm], 0x91, 0x6D, 0x12, 0x12 Reply
  * (Motor OFF): 0x0F, 0x00,  0x00,  0x91, 0x6D, 0x12, 0x12
  *   4. ACK read:   Gamepad sends 0x61 (R_RX_PAYLOAD) -> clocks out
- * tx_buf[1..7], and ISR resets tx_buf[1] = 0x0E for the next cycle.
+ * tx_buf[1..7], and ISR resets tx_buf[1] = SPI_STAT_IDLE for the next cycle.
  */
 extern "C" void SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQHandler(void) {
   if (NRF_SPIS1->EVENTS_END) {
@@ -266,13 +279,13 @@ extern "C" void SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQHandler(void) {
       if (cmd == 0x20 && len >= 2 && rx_buf[1] == 0x0E) {
         // Gamepad radio initialization (W_REGISTER CONFIG = 0x0E)
         tx_done = false;
-        tx_buf[1] = 0x0E;
+        tx_buf[1] = SPI_STAT_IDLE;
       } else if (cmd == 0xA0 && len >= 2) {
         // Gamepad loaded a TX packet (W_TX_PAYLOAD): arm STATUS = 0x60 for 0x07
         // poll
         last_tx_type = rx_buf[1];
         tx_done = true;
-        tx_buf[1] = 0x60;
+        tx_buf[1] = SPI_STAT_TX_READY;
 
         // Copy packet to main loop buffer if previous packet has been consumed
         if (!packet_ready && len <= sizeof(last_pkt)) {
@@ -305,26 +318,26 @@ extern "C" void SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQHandler(void) {
           }
           // Paired receiver ID bytes (must remain constant to keep solid green
           // LED)
-          tx_buf[4] = 0x91;
-          tx_buf[5] = 0x6D;
-          tx_buf[6] = 0x12;
-          tx_buf[7] = 0x12;
+          tx_buf[4] = PROTO_ID_0;
+          tx_buf[5] = PROTO_ID_1;
+          tx_buf[6] = PROTO_ID_2;
+          tx_buf[7] = PROTO_ID_3;
         } else {
           // Pairing / Wake sync request (0x71 or 0x81) -> reply with 0x72 +
           // receiver ID
           tx_buf[1] = 0x72;
           tx_buf[2] = 0x00;
           tx_buf[3] = 0x00;
-          tx_buf[4] = 0x91;
-          tx_buf[5] = 0x6D;
-          tx_buf[6] = 0x12;
-          tx_buf[7] = 0x12;
+          tx_buf[4] = PROTO_ID_0;
+          tx_buf[5] = PROTO_ID_1;
+          tx_buf[6] = PROTO_ID_2;
+          tx_buf[7] = PROTO_ID_3;
         }
       } else if (cmd == 0x61 || cmd == 0x27) {
         // ACK payload read (0x61) or IRQ flags cleared (0x27) -> return idle
         // STATUS = 0x0E
         tx_done = false;
-        tx_buf[1] = 0x0E;
+        tx_buf[1] = SPI_STAT_IDLE;
       }
     }
 
@@ -342,20 +355,38 @@ extern "C" void SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQHandler(void) {
  * Must be called AFTER setup_ble() so SoftDevice does not overwrite NVIC IRQ
  * settings.
  */
+static inline void set_miso_hiz() {
+  NRF_P0->PIN_CNF[PIN_MISO] =
+      (GPIO_PIN_CNF_DIR_Input << GPIO_PIN_CNF_DIR_Pos) |
+      (GPIO_PIN_CNF_INPUT_Disconnect << GPIO_PIN_CNF_INPUT_Pos);
+}
+
+static inline void reset_spis_tx_state() {
+  tx_done = false;
+  packet_ready = false;
+  motor_stop_reps = 0;
+  tx_buf[1] = SPI_STAT_IDLE;
+  tx_buf[4] = PROTO_ID_0;
+  tx_buf[5] = PROTO_ID_1;
+  tx_buf[6] = PROTO_ID_2;
+  tx_buf[7] = PROTO_ID_3;
+}
+
+static inline void arm_spis_dma() {
+  NRF_SPIS1->RXD.PTR = (uint32_t)rx_buf;
+  NRF_SPIS1->RXD.MAXCNT = sizeof(rx_buf);
+  NRF_SPIS1->TXD.PTR = (uint32_t)tx_buf;
+  NRF_SPIS1->TXD.MAXCNT = sizeof(tx_buf);
+}
+
+/**
+ * Configures the nRF52840 SPIS1 peripheral in SPI Mode 0 (MSB first).
+ * Starts with MISO in Hi-Z and SPIS1 disabled until BLE connects.
+ */
 void setup_spis() {
   memset(rx_buf, 0x00, sizeof(rx_buf));
   memset(tx_buf, 0x00, sizeof(tx_buf));
-  tx_buf[1] = 0x0E;
-  tx_buf[4] = 0x91;
-  tx_buf[5] = 0x6D;
-  tx_buf[6] = 0x12;
-  tx_buf[7] = 0x12;
-
-  // Configure MISO with Standard Drive (S0S1) to prevent loading shared data
-  // rising edges
-  NRF_P0->PIN_CNF[PIN_MISO] =
-      (GPIO_PIN_CNF_DIR_Output << GPIO_PIN_CNF_DIR_Pos) |
-      (GPIO_PIN_CNF_DRIVE_S0S1 << GPIO_PIN_CNF_DRIVE_Pos);
+  reset_spis_tx_state();
 
   NRF_SPIS1->ENABLE = 0;
   NRF_SPIS1->PSEL.CSN = PIN_CSN;
@@ -369,11 +400,7 @@ void setup_spis() {
 
   NRF_SPIS1->DEF = 0x00; // Default byte clocked out if semaphore is busy
   NRF_SPIS1->ORC = 0x00; // Over-read character
-
-  NRF_SPIS1->RXD.PTR = (uint32_t)rx_buf;
-  NRF_SPIS1->RXD.MAXCNT = sizeof(rx_buf);
-  NRF_SPIS1->TXD.PTR = (uint32_t)tx_buf;
-  NRF_SPIS1->TXD.MAXCNT = sizeof(tx_buf);
+  arm_spis_dma();
 
   // Priority 1 is the highest application interrupt priority permitted under
   // S140 SoftDevice
@@ -381,18 +408,25 @@ void setup_spis() {
   NVIC_SetPriority(SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQn, 1);
   NVIC_EnableIRQ(SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQn);
 
-  NRF_P0->PIN_CNF[PIN_CSN] = (GPIO_PIN_CNF_DIR_Input << GPIO_PIN_CNF_DIR_Pos) | (GPIO_PIN_CNF_INPUT_Connect << GPIO_PIN_CNF_INPUT_Pos) | (GPIO_PIN_CNF_PULL_Pullup << GPIO_PIN_CNF_PULL_Pos);
-  NRF_P0->PIN_CNF[PIN_MISO] = (GPIO_PIN_CNF_DIR_Input << GPIO_PIN_CNF_DIR_Pos) | (GPIO_PIN_CNF_INPUT_Disconnect << GPIO_PIN_CNF_INPUT_Pos);
+  NRF_P0->PIN_CNF[PIN_CSN] =
+      (GPIO_PIN_CNF_DIR_Input << GPIO_PIN_CNF_DIR_Pos) |
+      (GPIO_PIN_CNF_INPUT_Connect << GPIO_PIN_CNF_INPUT_Pos) |
+      (GPIO_PIN_CNF_PULL_Pullup << GPIO_PIN_CNF_PULL_Pos);
+
+  set_miso_hiz();
   spis_bridge_enabled = false;
 }
 
 void enable_spis_bridge() {
-  if (spis_bridge_enabled) return;
-  tx_done = false; packet_ready = false; motor_stop_reps = 0;
-  tx_buf[1] = 0x0E; tx_buf[4] = 0x91; tx_buf[5] = 0x6D; tx_buf[6] = 0x12; tx_buf[7] = 0x12;
-  NRF_P0->PIN_CNF[PIN_MISO] = (GPIO_PIN_CNF_DIR_Output << GPIO_PIN_CNF_DIR_Pos) | (GPIO_PIN_CNF_DRIVE_S0S1 << GPIO_PIN_CNF_DRIVE_Pos);
-  NRF_SPIS1->RXD.PTR = (uint32_t)rx_buf; NRF_SPIS1->RXD.MAXCNT = sizeof(rx_buf);
-  NRF_SPIS1->TXD.PTR = (uint32_t)tx_buf; NRF_SPIS1->TXD.MAXCNT = sizeof(tx_buf);
+  if (spis_bridge_enabled)
+    return;
+  reset_spis_tx_state();
+
+  NRF_P0->PIN_CNF[PIN_MISO] =
+      (GPIO_PIN_CNF_DIR_Output << GPIO_PIN_CNF_DIR_Pos) |
+      (GPIO_PIN_CNF_DRIVE_S0S1 << GPIO_PIN_CNF_DRIVE_Pos);
+
+  arm_spis_dma();
   NVIC_ClearPendingIRQ(SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQn);
   NRF_SPIS1->ENABLE = (SPIS_ENABLE_ENABLE_Enabled << SPIS_ENABLE_ENABLE_Pos);
   NRF_SPIS1->TASKS_RELEASE = 1;
@@ -400,10 +434,11 @@ void enable_spis_bridge() {
 }
 
 void disable_spis_bridge() {
-  if (!spis_bridge_enabled) return;
+  if (!spis_bridge_enabled)
+    return;
   spis_bridge_enabled = false;
   NRF_SPIS1->ENABLE = 0;
-  NRF_P0->PIN_CNF[PIN_MISO] = (GPIO_PIN_CNF_DIR_Input << GPIO_PIN_CNF_DIR_Pos) | (GPIO_PIN_CNF_INPUT_Disconnect << GPIO_PIN_CNF_INPUT_Pos);
+  set_miso_hiz();
 }
 
 // ============================================================================
@@ -483,9 +518,9 @@ void enter_deep_sleep() {
 
 #ifdef DEBUG
   if (is_usb_connected()) {
-    static bool logged = false;
-    if (!logged) {
-      logged = true;
+    static uint32_t last_sleep_log_ms = 0;
+    if (millis() - last_sleep_log_ms >= IDLE_SLEEP_TIMEOUT_MS) {
+      last_sleep_log_ms = millis();
       DBG_PRINTLN("[SLEEP] Idle > 5s (SYSTEM OFF skipped while USB cable is "
                   "connected)");
     }
@@ -507,9 +542,7 @@ void enter_deep_sleep() {
   NRF_USBD->ENABLE = 0;
 
   // 3. Disconnect MISO input buffer to avoid floating-pin leakage
-  NRF_P0->PIN_CNF[PIN_MISO] =
-      (GPIO_PIN_CNF_DIR_Input << GPIO_PIN_CNF_DIR_Pos) |
-      (GPIO_PIN_CNF_INPUT_Disconnect << GPIO_PIN_CNF_INPUT_Pos);
+  set_miso_hiz();
 
   // 4. Arm PIN_CSN (P0.17) as a hardware SENSE_Low wake-up source
   NRF_P0->PIN_CNF[PIN_CSN] =
@@ -634,37 +667,35 @@ int8_t map_axis(uint8_t raw) {
  * -> L3 Bit 14 (Button 15) = BTN_THUMBR      -> R3
  */
 uint16_t map_buttons(uint8_t btn1, uint8_t btn2) {
+  struct BtnMap {
+    uint8_t byte_idx; // 0 = btn1 (buf[2]), 1 = btn2 (buf[3])
+    uint8_t src_mask;
+    uint16_t hid_bit;
+  };
+
+  static constexpr BtnMap kMap[] = {
+    {1, 0x02, (1U << 0)},  // Cross (X)
+    {1, 0x04, (1U << 1)},  // Circle
+    {1, 0x01, (1U << 3)},  // Square
+    {1, 0x08, (1U << 4)},  // Triangle
+    {1, 0x10, (1U << 6)},  // L1
+    {1, 0x20, (1U << 7)},  // R1
+    {1, 0x40, (1U << 8)},  // L2
+    {1, 0x80, (1U << 9)},  // R2
+    {0, 0x01, (1U << 10)}, // Select
+    {0, 0x02, (1U << 11)}, // Start
+    {0, 0x10, (1U << 12)}, // HOME (PS / BlueRetro Home)
+    {0, 0x04, (1U << 13)}, // L3
+    {0, 0x08, (1U << 14)}, // R3
+};
+
+  const uint8_t bytes[2] = {btn1, btn2};
   uint16_t mask = 0;
-
-  if (!(btn2 & 0x02))
-    mask |= (1U << 0); // Cross (X)
-  if (!(btn2 & 0x04))
-    mask |= (1U << 1); // Circle
-  if (!(btn2 & 0x01))
-    mask |= (1U << 3); // Square
-  if (!(btn2 & 0x08))
-    mask |= (1U << 4); // Triangle
-
-  if (!(btn2 & 0x10))
-    mask |= (1U << 6); // L1
-  if (!(btn2 & 0x20))
-    mask |= (1U << 7); // R1
-  if (!(btn2 & 0x40))
-    mask |= (1U << 8); // L2
-  if (!(btn2 & 0x80))
-    mask |= (1U << 9); // R2
-
-  if (!(btn1 & 0x01))
-    mask |= (1U << 10); // Select
-  if (!(btn1 & 0x02))
-    mask |= (1U << 11); // Start
-  if (!(btn1 & 0x10))
-    mask |= (1U << 12); // HOME (PS / BlueRetro Home)
-  if (!(btn1 & 0x04))
-    mask |= (1U << 13); // L3
-  if (!(btn1 & 0x08))
-    mask |= (1U << 14); // R3
-
+  for (const auto &m : kMap) {
+    if (!(bytes[m.byte_idx] & m.src_mask)) {
+      mask |= m.hid_bit;
+    }
+  }
   return mask;
 }
 
@@ -795,7 +826,9 @@ void loop() {
     DBG_PRINTLN("[BLE RUMBLE] Watchdog timeout -> Motor stopped");
   }
 
-  if (!spis_bridge_enabled && (NRF_P0->IN & (1UL << PIN_CSN)) == 0) { spi_activity = true; }
+  if (!spis_bridge_enabled && (NRF_P0->IN & (1UL << PIN_CSN)) == 0) {
+    spi_activity = true;
+  }
 
   // Track SPI activity timestamp in main loop
   if (spi_activity) {
@@ -810,10 +843,14 @@ void loop() {
 
   // Process newly arrived 0xA0 controller state packet
   if (packet_ready) {
-    uint8_t len = last_rx_len;
-    uint8_t buf[32];
-    memcpy(buf, last_pkt, len);
+    uint8_t len = 0;
+    uint8_t buf[8] = {0};
+    __disable_irq();
+    len = last_rx_len;
+    uint8_t copy_len = (len < sizeof(buf)) ? len : sizeof(buf);
+    memcpy(buf, (const void *)last_pkt, copy_len);
     packet_ready = false;
+    __enable_irq();
 
     // Ignore pairing packets (0x71, 0x81); parse active state packets (0x0F,
     // 0x0E, 0x0D, 0x0B, 0x07)
