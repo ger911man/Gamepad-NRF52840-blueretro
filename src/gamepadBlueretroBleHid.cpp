@@ -206,15 +206,12 @@ static uint8_t tx_buf[32]; // EasyDMA transmit buffer clocked out on MISO
 static uint8_t
     last_pkt[32]; // Snapshot of the latest 0xA0 payload packet for loop()
 
-volatile bool packet_ready =
-    false; // True when last_pkt holds an unprocessed 0xA0 frame
-volatile uint8_t last_rx_len = 0; // Byte count of the snapshot in last_pkt
-volatile uint8_t last_tx_type =
-    0x71; // Header byte (rx_buf[1]) of the most recent 0xA0 packet
-volatile bool tx_done =
-    false; // True after 0xA0 TX load; arms STATUS=0x60 for next 0x07 poll
-volatile bool spi_activity =
-    false; // Set on every valid SPI transaction to reset sleep timer
+volatile bool     packet_ready    = false; // True when last_pkt holds an unprocessed 0xA0 frame
+volatile uint8_t  last_rx_len     = 0;     // Byte count of the snapshot in last_pkt
+volatile uint8_t  last_tx_type    = 0x71;  // Header byte (rx_buf[1]) of the most recent 0xA0 packet
+volatile bool     tx_done         = false; // True after 0xA0 TX load; arms STATUS=0x60 for next 0x07 poll
+volatile bool     spi_activity    = false; // Set on every valid SPI transaction to reset sleep timer
+volatile bool     spis_bridge_enabled = false;
 
 // Rumble motor PWM state (0x00 = OFF, 0xC0..0xFF = variable motor speed)
 volatile uint8_t ble_rumble_pwm =
@@ -384,8 +381,29 @@ void setup_spis() {
   NVIC_SetPriority(SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQn, 1);
   NVIC_EnableIRQ(SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQn);
 
+  NRF_P0->PIN_CNF[PIN_CSN] = (GPIO_PIN_CNF_DIR_Input << GPIO_PIN_CNF_DIR_Pos) | (GPIO_PIN_CNF_INPUT_Connect << GPIO_PIN_CNF_INPUT_Pos) | (GPIO_PIN_CNF_PULL_Pullup << GPIO_PIN_CNF_PULL_Pos);
+  NRF_P0->PIN_CNF[PIN_MISO] = (GPIO_PIN_CNF_DIR_Input << GPIO_PIN_CNF_DIR_Pos) | (GPIO_PIN_CNF_INPUT_Disconnect << GPIO_PIN_CNF_INPUT_Pos);
+  spis_bridge_enabled = false;
+}
+
+void enable_spis_bridge() {
+  if (spis_bridge_enabled) return;
+  tx_done = false; packet_ready = false; motor_stop_reps = 0;
+  tx_buf[1] = 0x0E; tx_buf[4] = 0x91; tx_buf[5] = 0x6D; tx_buf[6] = 0x12; tx_buf[7] = 0x12;
+  NRF_P0->PIN_CNF[PIN_MISO] = (GPIO_PIN_CNF_DIR_Output << GPIO_PIN_CNF_DIR_Pos) | (GPIO_PIN_CNF_DRIVE_S0S1 << GPIO_PIN_CNF_DRIVE_Pos);
+  NRF_SPIS1->RXD.PTR = (uint32_t)rx_buf; NRF_SPIS1->RXD.MAXCNT = sizeof(rx_buf);
+  NRF_SPIS1->TXD.PTR = (uint32_t)tx_buf; NRF_SPIS1->TXD.MAXCNT = sizeof(tx_buf);
+  NVIC_ClearPendingIRQ(SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQn);
   NRF_SPIS1->ENABLE = (SPIS_ENABLE_ENABLE_Enabled << SPIS_ENABLE_ENABLE_Pos);
   NRF_SPIS1->TASKS_RELEASE = 1;
+  spis_bridge_enabled = true;
+}
+
+void disable_spis_bridge() {
+  if (!spis_bridge_enabled) return;
+  spis_bridge_enabled = false;
+  NRF_SPIS1->ENABLE = 0;
+  NRF_P0->PIN_CNF[PIN_MISO] = (GPIO_PIN_CNF_DIR_Input << GPIO_PIN_CNF_DIR_Pos) | (GPIO_PIN_CNF_INPUT_Disconnect << GPIO_PIN_CNF_INPUT_Pos);
 }
 
 // ============================================================================
@@ -430,11 +448,18 @@ void hid_rumble_output_cb(uint16_t conn_hdl, BLECharacteristic *chr,
  * Ensures the rumble motor stops immediately if Bluetooth disconnects
  * mid-vibration.
  */
+void ble_connect_cb(uint16_t conn_hdl) {
+  (void)conn_hdl;
+  enable_spis_bridge();
+  DBG_PRINTLN("[BLE] Connected -> SPIS1 bridge enabled");
+}
+
 void ble_disconnect_cb(uint16_t conn_hdl, uint8_t reason) {
   (void)conn_hdl;
   (void)reason;
   ble_rumble_pwm = 0x00;
-  DBG_PRINTLN("[BLE] Disconnected -> Rumble motor cleared");
+  disable_spis_bridge();
+  DBG_PRINTLN("[BLE] Disconnected -> Rumble cleared & SPIS1 paused");
 }
 
 // ============================================================================
@@ -510,6 +535,7 @@ void setup_ble() {
       0); // 0 dBm gives strong indoor range with minimal RF noise
   Bluefruit.setName("PS2 Wireless Gamepad");
   Bluefruit.autoConnLed(false); // Disable onboard LED blinking to save battery
+  Bluefruit.Periph.setConnectCallback(ble_connect_cb);
   Bluefruit.Periph.setDisconnectCallback(ble_disconnect_cb);
 
   // Device Information Service (helps BlueRetro and OSes identify the
@@ -768,6 +794,8 @@ void loop() {
     ble_rumble_pwm = 0x00;
     DBG_PRINTLN("[BLE RUMBLE] Watchdog timeout -> Motor stopped");
   }
+
+  if (!spis_bridge_enabled && (NRF_P0->IN & (1UL << PIN_CSN)) == 0) { spi_activity = true; }
 
   // Track SPI activity timestamp in main loop
   if (spi_activity) {
