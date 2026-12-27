@@ -42,4 +42,18 @@
 * **TC-15 (Sleep-While-Rumbling Flush):** Trigger active rumble and allow the gamepad to hit idle timeout.
   * *Expected:* `enter_deep_sleep()` clears PWM and flushes stop packets for `20 ms` before disabling `SPIS1`, ensuring the motor never stays spinning in `SYSTEM OFF`.
 * **TC-16 (Dynamic USB VBUS Power Management):** Boot with `#define DEBUG` enabled and a USB cable connected, then unplug the USB cable mid-session.
-  * *Expected:* Serial and `NRF_USBD` shut down immediately upon `VBUS` loss, and `SYSTEM OFF` (`~
+  * *Expected:* Serial and `NRF_USBD` shut down immediately upon `VBUS` loss, and `SYSTEM OFF`
+
+### 7. BLE Disconnect LED & SPIS1 Pause/Resume Bridge
+* **TC-17 (Cold Boot Before BLE Connection):** Power on the gamepad with BLE Bluetooth disabled on PC/BlueRetro (or out of range).
+  * *Expected:* Gamepad LED immediately blinks (searching/disconnected) because `SPIS1` is paused at boot; after ~15–20 s the gamepad COB sleeps, and 5 s later the nRF52840 enters `SYSTEM OFF` (`~98.5 µA`).
+* **TC-18 (Wake from Deep Sleep While BLE Host Is Waiting):** With PC/BlueRetro BLE scanning/ready, press `START` on the sleeping gamepad.
+  * *Expected:* nRF52840 wakes in `< 2 ms`, connects over BLE, enables `SPIS1`, and the gamepad LED transitions from blinking to **solid** within `< 100 ms` of BLE connection.
+* **TC-19 (Mid-Session BLE Host Disconnect):** While connected and actively pressing buttons/sticks on PC or BlueRetro, turn off Bluetooth on the PC (or power off BlueRetro).
+  * *Expected:* Within `< 1 s` of BLE link drop, the gamepad LED **immediately starts blinking** (indicating disconnected state), and all inputs stop.
+* **TC-20 (Mid-Session BLE Reconnect Without Power-Cycling Gamepad):** Immediately after **TC-19** (while the gamepad LED is still blinking within its 15–20 s awake window), turn Bluetooth back on / power BlueRetro back on.
+  * *Expected:* BLE reconnects automatically, `enable_spis_bridge()` re-arms `SPIS1`, the gamepad LED locks **solid**, and all buttons/sticks respond immediately with zero stuck inputs.
+* **TC-21 (Disconnect While Rumble Motor Is Actively Spinning):** Trigger continuous rumble (`PWM > 0`) in a game or test tool, then turn off Bluetooth on the host mid-rumble.
+  * *Expected:* Motor stops immediately (`ble_rumble_pwm = 0x00`, `SPIS1` disabled) and the gamepad LED starts blinking—motor does **not** stay stuck spinning.
+* **TC-22 (Repeated Connect/Disconnect Stress Cycle — 5x):** Toggle Bluetooth OFF → ON 5 times in a row while keeping the gamepad awake (tapping a button every few seconds).
+  * *Expected:* Every disconnect triggers immediate LED blinking, and every reconnect locks the LED solid and restores normal `125 Hz` input + rumble without hanging `SPIS1` EasyDMA.
