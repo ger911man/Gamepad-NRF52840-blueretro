@@ -1,6 +1,16 @@
 #include <bluefruit.h>
 #include <nrf_gpio.h>
 
+// Onboard blue/red status LED on Pro Micro nRF52840 / Nice!Nano is P0.15 (active HIGH)
+// (If your clone's onboard LED is active LOW, flip LED_ON = 0 and LED_OFF = 1)
+const uint8_t PIN_LED = 31; // P0.31
+const uint8_t LED_ON  = 1;
+const uint8_t LED_OFF = 0;
+
+// Deep sleep timeouts (in milliseconds)
+const uint32_t SLEEP_DISCONNECTED_MS = 2UL * 60UL * 1000UL;  // 2 min if not connected
+const uint32_t SLEEP_IDLE_CONN_MS    = 10UL * 60UL * 1000UL; // 10 min idle while connected
+
 // Pure 16-Button + 8-Way Hat Switch BLE Gamepad Descriptor (0 Axes)
 uint8_t const desc_16btn_gamepad[] = {
   0x05, 0x01,        // Usage Page (Generic Desktop Ctrls)
@@ -64,12 +74,10 @@ const uint8_t PIN_CROSS  = 22;  // P0.22 (Silkscreen: 4)  -> Button 1 (PS1 Cross
 const uint8_t PIN_CIRCLE = 24;  // P0.24 (Silkscreen: 5)  -> Button 2 (PS1 Circle)
 const uint8_t PIN_SQUARE = 32;  // P1.00 (Silkscreen: 6)  -> Button 4 (PS1 Square)
 const uint8_t PIN_TRI    = 11;  // P0.11 (Silkscreen: 7)  -> Button 5 (PS1 Triangle)
-const uint8_t PIN_L1     = 36;  // P1.04 (Silkscreen: 8)  -> Button 7 (PS1 L1)
-//const uint8_t PIN_R1     = 38;  // P1.06 (Silkscreen: 9)  -> Button 8 (PS1 R1)
-const uint8_t PIN_R1     = 2;  // 002
-//const uint8_t PIN_L2     = 2;   // P0.02 (Silkscreen: A1) -> Button 9 (PS1 L2)
-const uint8_t PIN_L2     = 38;   // 106
-const uint8_t PIN_R2     = 29;  // P0.29 (Silkscreen: A2) -> Button 10 (PS1 R2)
+const uint8_t PIN_R1     = 38;  // P1.04 (Silkscreen: 8)  -> Button 7 (PS1 R1)
+const uint8_t PIN_R2     = 36;  // P1.06 (Silkscreen: 9)  -> Button 9 (PS1 R2)
+const uint8_t PIN_L1     = 29;  // P0.02 (Silkscreen: A1) -> Button 8 (PS1 L1)
+const uint8_t PIN_L2     = 2 ;  // P0.29 (Silkscreen: A2) -> Button 10 (PS1 L2)
 const uint8_t PIN_SELECT = 43;  // P1.11 (Silkscreen: 14) -> Button 11 (Select)
 const uint8_t PIN_START  = 45;  // P1.13 (Silkscreen: 15) -> Button 12 (Start)
 const uint8_t PIN_HOME   = 47;  // P1.15 (Silkscreen: A0) -> Button 13 (PS / Home)
@@ -83,9 +91,62 @@ const uint8_t allPins[] = {
 
 uint16_t lastButtons = 0xFFFF;
 uint8_t lastHat = 0xFF;
+uint32_t lastActivityMs = 0;
+uint32_t lastBlinkMs = 0;
+bool ledState = false;
 
 inline bool isPressed(uint8_t pin) {
   return nrf_gpio_pin_read(pin) == 0;
+}
+
+void enterDeepSleep() {
+  // Turn LED completely off
+  nrf_gpio_pin_write(PIN_LED, LED_OFF);
+
+  // Wait until no buttons are currently held down so it doesn't wake immediately
+  bool anyHeld = true;
+  while (anyHeld) {
+    anyHeld = false;
+    for (uint8_t p : allPins) {
+      if (isPressed(p)) {
+        anyHeld = true;
+        break;
+      }
+    }
+    delay(20);
+  }
+
+  // Enable LOW-level sense wake-up on all 15 button pins
+  for (uint8_t p : allPins) {
+    nrf_gpio_cfg_sense_input(p, NRF_GPIO_PIN_PULLUP, NRF_GPIO_PIN_SENSE_LOW);
+  }
+
+  // Enter System OFF deep sleep (~2 uA); any button press resets & wakes board
+  sd_power_system_off();
+}
+
+void updateStatusLed(bool connected, uint32_t now) {
+  if (connected) {
+    if (!ledState) {
+      ledState = true;
+      nrf_gpio_pin_write(PIN_LED, LED_ON);
+    }
+  } else {
+    // Blinks for = 30 ms every 530 ms
+    if (ledState) {
+      if (now - lastBlinkMs >= 30) {
+        lastBlinkMs = now;
+        ledState = !ledState;
+        nrf_gpio_pin_write(PIN_LED,  LED_OFF);
+      }
+    } else {
+      if (now - lastBlinkMs >= 500) {
+        lastBlinkMs = now;
+        ledState = !ledState;
+        nrf_gpio_pin_write(PIN_LED,  LED_ON);
+      }
+    }
+  }
 }
 
 void startAdv() {
@@ -101,9 +162,17 @@ void startAdv() {
 }
 
 void setup() {
+  nrf_gpio_cfg_output(PIN_LED);
+  nrf_gpio_pin_write(PIN_LED, LED_OFF);
+
   for (uint8_t p : allPins) {
     nrf_gpio_cfg_input(p, NRF_GPIO_PIN_PULLUP);
   }
+
+  // Disable onboard external 3.3V boost/LDO if present on Nice!Nano clones (P0.13)
+  // to save battery if unused (safe to leave commented unless using VCC pin)
+  // nrf_gpio_cfg_output(13);
+  // nrf_gpio_pin_write(13, 0);
 
   Bluefruit.begin();
   Bluefruit.setTxPower(4);
@@ -115,6 +184,8 @@ void setup() {
 
   blepad.begin();
   startAdv();
+
+  lastActivityMs = millis();
 }
 
 uint8_t readHat() {
@@ -134,9 +205,51 @@ uint8_t readHat() {
   return 0;
 }
 
+const uint32_t POWEROFF_HOLD_MS = 1500; // Hold L1+R1+L2+R2+Start+Select for 1.5 s
+uint32_t comboStartMs = 0;
+
+void checkPowerOffCombo(uint32_t now) {
+  bool comboHeld = isPressed(PIN_L1) && isPressed(PIN_R1) &&
+                   isPressed(PIN_L2) && isPressed(PIN_R2) &&
+                   isPressed(PIN_START) && isPressed(PIN_SELECT);
+
+  if (comboHeld) {
+    if (comboStartMs == 0) {
+      comboStartMs = now;
+    } else if (now - comboStartMs >= POWEROFF_HOLD_MS) {
+      // Quick 2-blink confirmation before sleeping
+      for (int i = 0; i < 2; i++) {
+        nrf_gpio_pin_write(PIN_LED, LED_OFF);
+        delay(80);
+        nrf_gpio_pin_write(PIN_LED, LED_ON);
+        delay(80);
+      }
+      enterDeepSleep(); // Waits for release, turns LED off, enters ~2 uA System OFF
+    }
+  } else {
+    comboStartMs = 0;
+  }
+}
+
 void loop() {
-  if (!Bluefruit.connected()) {
-    delay(20);
+  uint32_t now = millis();
+  bool connected = Bluefruit.connected();
+
+  updateStatusLed(connected, now);
+  checkPowerOffCombo(now);
+
+  if (!connected) {
+    // Allow any button press while disconnected to reset the 2-min sleep timer
+    for (uint8_t p : allPins) {
+      if (isPressed(p)) {
+        lastActivityMs = now;
+        break;
+      }
+    }
+    if (now - lastActivityMs >= SLEEP_DISCONNECTED_MS) {
+      enterDeepSleep();
+    }
+    delay(10);
     return;
   }
 
@@ -159,6 +272,14 @@ void loop() {
     blepad.sendReport(hat, btns);
     lastButtons = btns;
     lastHat = hat;
+    lastActivityMs = now;
+  } else if (btns != 0 || hat != 0) {
+    // Keep awake while any button is held down
+    lastActivityMs = now;
+  }
+
+  if (now - lastActivityMs >= SLEEP_IDLE_CONN_MS) {
+    enterDeepSleep();
   }
 
   delay(4);
